@@ -97,11 +97,20 @@ class Weather:
         """Hour of day (0–24) at the start of `tick`; tick 0 is midnight."""
         return (tick * self.tick_minutes / 60) % 24
 
+    def typical_temperature(self, tick):
+        """Expected day/night cycle used as a reference for sensor observations."""
+        e = self.env
+        return e.mean_temp + e.temp_amplitude * math.cos(2 * math.pi * (self.hour(tick) - e.peak_hour) / 24)
+
     def temperature(self, tick):
-        """Smooth day/night cycle: hottest at peak_hour, coolest 12 hours later."""
+        """Smooth day/night cycle with any active heat event."""
         e = self.env
         extra = e.heatwave_extra_temp if self.heatwave_left else 0
-        return e.mean_temp + extra + e.temp_amplitude * math.cos(2 * math.pi * (self.hour(tick) - e.peak_hour) / 24)
+        return self.typical_temperature(tick) + extra
+
+    def typical_humidity(self, tick):
+        """Synthetic relative humidity reference, in percent, for the time of day."""
+        return 50 - 1.5 * (self.typical_temperature(tick) - self.env.mean_temp)
 
     def drying_factor(self, temperature):
         """Multiplier on each cell's base drying rate; hotter air dries faster."""
@@ -126,12 +135,18 @@ class Weather:
         """Conditions for the interval starting at `tick`. Call once per cycle."""
         temperature = self.temperature(tick)
         rain = self.rain()
+        # Synthetic weather observation for the diagnostic exercise. Soil drying
+        # continues to use the existing temperature, rain, and drought model.
+        humidity = self.typical_humidity(tick) - 1.5 * (temperature - self.typical_temperature(tick))
+        humidity += 20 if rain else 0
+        humidity -= 10 if self.drought_left else 0
         factor = self.drying_factor(temperature) * (self.env.rain_drying_factor if rain else 1)
         if self.drought_left:
             factor *= self.env.drought_drying_factor
         self.heatwave_left = max(0, self.heatwave_left - 1)
         self.drought_left = max(0, self.drought_left - 1)
-        return dict(temperature=temperature, drying_factor=factor, rain=rain)
+        return dict(temperature=temperature, humidity=max(0.0, min(100.0, humidity)),
+                    drying_factor=factor, rain=rain)
 
     def start_heatwave(self, ticks=None):
         """Raise temperatures for `ticks` cycles, heatwave_ticks by default (restarts if already active)."""

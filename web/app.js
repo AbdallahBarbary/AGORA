@@ -1,8 +1,7 @@
-// AGORA dashboard. Look and structure follow the design mock-up; every number, threshold,
-// name and rule comes from the server's state (config, environment, agent_config).
+// AGORA dashboard. Simulation settings and decisions come from the server.
 'use strict';
 let state = null, view = 'farm', selected = null, flash = '', timer = null, busy = false, pending = Promise.resolve();
-let speedIdx = 1, msgFilter = 'all';
+let speedIdx = 0, msgFilter = 'all';
 let runHistory = [], selectedRunIds = new Set();
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
@@ -24,26 +23,9 @@ const STATE_LABEL = {ok: 'Healthy', need: 'Needs water', crit: 'Critical'};
 const ZONE_VAR = ['--z-north', '--z-east', '--z-west', '--z-south'];   // fixed order, never cycled
 const zoneColor = z => `var(${ZONE_VAR[state.zone_names.indexOf(z)]})`;
 const agentName = n => n === 'Manager' ? 'Manager' : n === 'all' ? 'All agents' : `${n} agent`;
-const SPEEDS = [{label: 'Slow', hint: '1 cycle a second', ms: 1000, cycles: 1}, {label: 'Normal', hint: '4 cycles a second', ms: 250, cycles: 1},
+const POLICY_LABELS = {baseline: 'Baseline', bdi: 'BDI', planning: 'BDI + planning'};
+const SPEEDS = [{label: 'Slow', hint: '1 cycle every 3 seconds', ms: 3000, cycles: 1}, {label: 'Normal', hint: '4 cycles a second', ms: 250, cycles: 1},
                 {label: 'Fast', hint: 'a day in about 4 seconds', ms: 250, cycles: 3}];
-
-// ---------- soil colours: brown below critical, straw below the irrigation line, green above ----------
-function soil(v) {
-  const c = cfg().critical, t = cfg().trigger;
-  const stops = [[0, [122, 82, 46]], [c - .01, [176, 128, 74]], [c, [201, 163, 104]], [t - .01, [222, 196, 130]], [t, [170, 190, 110]], [100, [52, 104, 50]]];
-  v = Math.max(0, Math.min(100, v));
-  for (let i = 1; i < stops.length; i++) {
-    const [a, ca] = stops[i - 1], [b, cb] = stops[i];
-    if (v <= b) { const k = b === a ? 1 : (v - a) / (b - a); return ca.map((x, j) => Math.round(x + (cb[j] - x) * k)); }
-  }
-  return stops[stops.length - 1][1];
-}
-function ink(rgb) {   // dark or light text, whichever has more contrast on this soil colour
-  const l = rgb.map(x => { x /= 255; return x <= .03928 ? x / 12.92 : Math.pow((x + .055) / 1.055, 2.4); });
-  const lum = .2126 * l[0] + .7152 * l[1] + .0722 * l[2];
-  return 1.05 / (lum + .05) >= (lum + .05) / .0613 ? '#FFFFFF' : '#1D1B16';
-}
-const rgb = c => `rgb(${c.join(',')})`;
 
 // ---------- server calls (queued so playback, buttons and the demo never overlap) ----------
 function api(path, body) { pending = pending.then(() => call(path, body)); return pending; }
@@ -78,10 +60,11 @@ function render() {
     $('zone-filter').innerHTML = '<option value="all">All zones</option>' + state.zone_names.map(z => `<option>${esc(z)}</option>`).join('');
   }
   $('scenario').value = state.scenario;
+  $('policy').value = state.policy;
   renderControls();
-  if (view === 'farm') { renderField(); renderManager(); renderTank(); renderPlot(); drawChart(); }
+  if (view === 'farm') { renderField(); renderManager(); renderTank(); renderPlot(); renderPlan(); if ($('moisture-history').open) drawChart(); }
   else if (view === 'details') { renderMessages(); renderRows(); }
-  else renderRunsView();
+  else if (view === 'runs') renderRunsView();
 }
 
 function renderControls() {
@@ -98,57 +81,35 @@ function renderControls() {
   if (w.drought_left) chips.push(`<span class="ev-chip"><span class="dot" style="background:var(--drought-icon)"></span>Drought · ${left(w.drought_left)}</span>`);
   if (state.pump_off_left) chips.push(`<span class="ev-chip"><span class="dot" style="background:var(--pump-icon)"></span>Pump failure · ${left(state.pump_off_left)}</span>`);
   if (w.raining) chips.push(`<span class="ev-chip"><span class="dot" style="background:var(--water)"></span>Raining</span>`);
-  $('active-events').innerHTML = chips.join('') || '<span class="small muted">None</span>';
+  $('active-events').innerHTML = chips.join('');
   showPlay();
 }
 
 // ---------- the field ----------
-const ICON_CRIT = bg => `<svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M6 1l5.2 9.5H.8z" fill="currentColor"/><path d="M6 4.5v3M6 9v.2" stroke="${bg}" stroke-width="1.5" stroke-linecap="round"/></svg>`;
-const ICON_NEED = '<svg aria-hidden="true" width="10" height="10" viewBox="0 0 10 10"><circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>';
-const DROP_BADGE = '<svg class="drop" aria-hidden="true" width="20" height="20" viewBox="0 0 18 18"><circle cx="9" cy="9" r="8.3" fill="var(--water)" stroke="#FFFFFF" stroke-width="1.4"/><path d="M9 4.2c-1.8 2.4-2.8 3.9-2.8 5.2a2.8 2.8 0 005.6 0c0-1.3-1-2.8-2.8-5.2z" fill="#FFFFFF"/></svg>';
-const SMALL_DROP = '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><path d="M6 1c-1.9 2.5-2.9 4-2.9 5.4a2.9 2.9 0 005.8 0C8.9 5 7.9 3.5 6 1z" fill="var(--water)"/></svg>';
-
 function renderField() {
-  const c = cfg(), side = Math.round(Math.sqrt(state.cells.length));
-  $('field-sub').textContent = `${side} × ${side} plots seen from above · soil moisture, % of available water`;
-  $('field-note').textContent = `Brown plots are below the ${c.critical}% critical line, straw plots are below the ${c.trigger}% irrigation line, green plots are healthy. ` +
-    `Numbers are each plot's real moisture; select a plot to see what its sensor read, what its agent asked for and what the Manager decided.`;
-  const ramp = (a, b) => `linear-gradient(90deg,${rgb(soil(a))},${rgb(soil(b))})`;
-  $('legend').innerHTML = `<span><span class="mono small muted">0%</span><span class="ramp">
-      <span style="flex:${c.critical};background:${ramp(0, c.critical - .01)}"></span><span style="flex:${c.trigger - c.critical};background:${ramp(c.critical, c.trigger - .01)}"></span>
-      <span style="flex:${100 - c.trigger};background:${ramp(c.trigger, 100)}"></span></span><span class="mono small muted">100%</span></span>
-    <span><span class="pipe-key"></span>Pipe from the tank</span><span>${DROP_BADGE.replace('class="drop" ', '').replace('width="20" height="20"', 'width="16" height="16"')}Watered this cycle</span>`;
-  const full = state.capacity, share = Math.max(0, Math.min(1, state.tank / full));
-  $('field').className = 'field' + (state.tank <= 0 ? ' dry' : '');
-  $('field').innerHTML = `<div class="pipe v" aria-hidden="true"></div><div class="pipe h" aria-hidden="true"></div>` +
-    state.zone_names.map(zoneBlock).join('') +
-    `<div class="tank-dial" role="img" aria-label="Shared tank in the middle of the field, ${Math.round(share * 100)} percent of a full tank">
-      <svg aria-hidden="true" width="72" height="72" viewBox="0 0 72 72"><circle cx="36" cy="36" r="30" fill="none" stroke="var(--hair)" stroke-width="5"/>
-      <circle cx="36" cy="36" r="30" fill="none" stroke="var(--water)" stroke-width="5" stroke-linecap="round" stroke-dasharray="${(share * 188.5).toFixed(1)} 200" transform="rotate(-90 36 36)"/></svg>
-      <b>${Math.round(share * 100)}%</b><span>tank</span></div>`;
+  const c = cfg();
+  $('field-tank').textContent = `Tank ${pct(100 * state.tank / state.capacity)} full`;
+  $('legend').innerHTML = `<span class="legend-critical">Critical &lt; ${c.critical}%</span>
+    <span class="legend-dry">Dry &lt; ${c.trigger}%</span><span>Healthy ≥ ${c.trigger}%</span>
+    <span class="legend-watered">Watered</span>`;
+  $('field').innerHTML = state.zone_names.map(zoneBlock).join('');
 }
-function zoneBlock(z, zi) {
-  const cells = state.cells.filter(c => c.zone === z), info = state.zones.find(x => x.name === z), c = cfg();
-  const avg = cells.reduce((a, x) => a + x.moisture, 0) / cells.length, need = cells.filter(x => x.moisture < c.trigger).length;
-  const flowing = cells.some(x => decisionFor(x.id)?.allocated > 0);
-  const share = state.agent_config.stressed_share, limit = Math.floor(cells.length * share);
-  const stripes = (zi === 0 || zi === 3) ? 90 : 0;                 // crop rows: alternate direction by zone
-  return `<section class="zone" aria-label="${esc(z)} zone">
-    <div class="zone-head"><h3><span class="zone-key" style="background:${zoneColor(z)}" aria-hidden="true"></span>${esc(z)}</h3>
-      <span class="soft">Average ${pct(avg)}</span>
-      <span class="need">${need === 0 ? 'No plots need water' : plural(need, 'plot') + (need === 1 ? ' needs' : ' need') + ' water'}</span>
-      ${info.stressed ? `<span class="badge crit" title="The ${esc(z)} agent estimates more than ${limit} of its ${cells.length} plots below ${c.trigger}%">Stressed</span>` : ''}
-      ${flowing ? `<span class="receiving">${SMALL_DROP}Receiving water</span>` : ''}</div>
-    <div class="plots">${cells.map(x => plotButton(x, stripes)).join('')}</div></section>`;
+
+function zoneBlock(zone) {
+  const cells = state.cells.filter(c => c.zone === zone);
+  const average = cells.reduce((sum, cell) => sum + cell.moisture, 0) / cells.length;
+  return `<section class="zone" aria-label="${esc(zone)} zone">
+    <div class="zone-head"><h3>${esc(zone)}</h3><span class="soft">${pct(average)} avg.</span></div>
+    <div class="plots">${cells.map(plotButton).join('')}</div></section>`;
 }
-function plotButton(c, deg) {
-  const v = c.moisture, st = stateOf(v), col = soil(v), fg = ink(col), r = decisionFor(c.id), watered = r?.allocated > 0;
-  const tex = `repeating-linear-gradient(${deg}deg, ${v >= cfg().trigger ? 'rgba(255,255,255,0.10)' : 'rgba(60,40,20,0.07)'} 0 2px, transparent 2px 9px)`;
-  return `<button class="plot${watered ? ' watered' : ''}${c.id === selected ? ' sel' : ''}" data-cell="${esc(c.id)}" aria-pressed="${c.id === selected}"
-      aria-label="${esc(c.id)}, ${Math.round(v)} percent, ${STATE_LABEL[st].toLowerCase()}${watered ? ', watered this cycle' : ''}"
-      style="color:${fg};background-color:${rgb(col)};background-image:${tex}">
-    <span class="pid">${st === 'crit' ? ICON_CRIT(rgb(col)) : st === 'need' ? ICON_NEED : ''}${esc(c.id)}</span>
-    <span class="pct">${Math.round(v)}%</span>${watered ? DROP_BADGE : ''}</button>`;
+
+function plotButton(cell) {
+  const moisture = cell.moisture, status = stateOf(moisture);
+  const watered = decisionFor(cell.id)?.allocated > 0;
+  return `<button class="plot ${status}${watered ? ' watered' : ''}${cell.id === selected ? ' sel' : ''}"
+      data-cell="${esc(cell.id)}" aria-pressed="${cell.id === selected}"
+      aria-label="${esc(cell.id)}, ${Math.round(moisture)} percent, ${STATE_LABEL[status].toLowerCase()}${watered ? ', watered this cycle' : ''}">
+    <span class="pid">${esc(cell.id)}</span><span class="pct">${pct(moisture)}</span></button>`;
 }
 
 // ---------- what the Manager is doing ----------
@@ -162,6 +123,19 @@ function renderManager() {
   else if (a.level === 'local') box = ['need', 'Local problem', `${plural(a.stressed.length, 'zone')} ${a.stressed.length === 1 ? 'is' : 'are'} stressed: ${list(a.stressed)}. The rest of the farm is fine.`];
   else box = ['crit', 'Farm-wide problem', `${a.stressed.length} of ${s.zone_names.length} zones are stressed: ${list(a.stressed)}.`];
   let html = `<div class="assess ${box[0]}"><div class="k">Farm assessment</div><div class="t">${box[1]}</div><div class="x">${esc(box[2])}</div></div>`;
+  if (a?.shared_outlook) html += `<p class="soft">${esc(a.shared_outlook.message)}</p>`;
+  const findings = a?.shared_outlook?.findings;
+  if (findings?.length) html += findings.map(finding => `<div class="plot-decision">
+    <h3>${esc(finding.label)}</h3>
+    <p class="soft">${esc(finding.interpretation)}</p>
+    <ul class="soft evidence-list">${finding.evidence.map(item => `<li>${esc(item)}</li>`).join('')}</ul>
+  </div>`).join('');
+  const investigation = a?.shared_outlook?.investigation;
+  if (investigation) html += `<div class="plot-decision">
+    <h3>Diagnostic investigation · cycle ${investigation.cycle}</h3>
+    <p class="soft">${esc(investigation.message)}</p>
+    ${investigation.plot_ids?.length ? `<p class="soft">Evidence: ${esc(investigation.plot_ids.join(', '))}.</p>` : ''}
+  </div>`;
   if (!s.tick) {
     html += `<p class="soft">No cycles have run yet. Press Play or Step one cycle to start. Each cycle is ${c.tick_minutes} simulated minutes.</p>`;
     $('manager').innerHTML = html; return;
@@ -175,12 +149,13 @@ function renderManager() {
   } else {
     lines.push(`${plural(d.length, 'plot')} asked for water, ${L(asked)} in total.`);
     lines.push(`${ok} approved in full, ${cut} reduced and ${no} rejected${given ? `, ${L(given)} sent out` : ''}.`);
-    if (!given && s.tank <= 0) lines.push('The tank was empty, so every request was rejected.');
+    if (a?.irrigation_plan) lines.push('The Manager authorized only the current step of the irrigation plan.');
+    else if (!given && s.tank <= 0) lines.push('The tank was empty, so every request was rejected.');
     else if (a?.shortage) lines.push(`There was not enough water for everyone. Plots below ${c.critical}% were served first; the other requests shared what was left in proportion to what each asked for.`);
     else lines.push('There was enough water, so every request was approved in full.');
   }
   const scarcity = Math.max(0, 1 - s.tank / ac.comfortable_tank);
-  if (scarcity > 0) lines.push(`<span class="minor">The tank is below ${L(ac.comfortable_tank)}, so the Manager has raised the water price to ×${(1 + ac.scarcity_price * scarcity).toFixed(1)}: agents now wait longer and may ask for half a refill.</span>`);
+  if (scarcity > 0) lines.push(`<span class="minor">The tank is below ${L(ac.comfortable_tank)}, so the Manager has raised the water price to ×${(1 + ac.scarcity_price * scarcity).toFixed(1)}: agents weigh water use more heavily.</span>`);
   html += `<div class="lines">${lines.map(t => `<p>${t}</p>`).join('')}</div>
     <div class="stats"><div class="stat"><div class="k">Asked</div><div class="v">${d.length}</div></div>
       <div class="stat"><div class="k"><span class="dot" style="background:#3F7A3A"></span>Approved</div><div class="v">${ok}</div></div>
@@ -191,9 +166,30 @@ function renderManager() {
     const tags = (label, zones) => zones.length ? `<div><span class="label">${label}</span><div class="zone-tags">${zones.map(z => `<span>${esc(z)}</span>`).join('')}</div></div>` : '';
     html += `<div class="short"><div class="t">Water is short</div>
       <div class="pair"><div><div class="label">Asked for</div><div class="v">${L(sh.requested)}</div></div><div><div class="label">Available in the tank</div><div class="v">${L(sh.available)}</div></div></div>
-      ${tags(`Critical plots served first in`, sh.prioritised)}${tags('Normal requests reduced in', sh.reduced)}${tags('Normal requests got nothing in', sh.delayed)}</div>`;
+      ${tags(a.irrigation_plan ? 'Critical requests in' : 'Critical plots served first in', sh.prioritised)}${tags('Normal requests reduced in', sh.reduced)}${tags('Normal requests got nothing in', sh.delayed)}</div>`;
   }
   $('manager').innerHTML = html;
+}
+
+function renderPlan() {
+  $('plan-panel').hidden = state.policy !== 'planning';
+  if (state.policy !== 'planning') return;
+  const plan = state.assessment?.irrigation_plan;
+  $('plan-status').textContent = plan ? plan.status : 'Waiting to start';
+  if (!plan) {
+    $('plan-content').innerHTML = '<p class="soft">Step one cycle to see the schedule.</p>';
+    return;
+  }
+  $('plan-content').innerHTML = `<p>${esc(plan.reason)}</p>
+    <p class="soft">Strategy: ${esc(plan.strategy)}. Expected supply: ${L(plan.inflow_per_cycle)} per cycle.</p>
+    ${plan.previous_pending_litres !== undefined ? `<p class="soft">Previous unfinished schedule: ${L(plan.previous_pending_litres)}.</p>` : ''}
+    <div class="table-box"><table>
+      <thead><tr><th scope="col">Cycle</th><th scope="col">Water by zone</th><th scope="col">Tank after</th></tr></thead>
+      <tbody>${plan.steps.map((step, index) => `<tr>
+        <td>${step.cycle} · ${index ? 'Projected' : 'Released'}</td>
+        <td>${Object.entries(step.zones).map(([zone, amount]) => `${esc(zone)} ${L(amount)}`).join(', ') || 'None'}</td>
+        <td>${L(step.tank_after)}</td></tr>`).join('')}</tbody>
+    </table></div>`;
 }
 
 // ---------- water tank ----------
@@ -219,18 +215,15 @@ function renderPlot() {
     return;
   }
   const p = cell.plan, r = decisionFor(cell.id), st = stateOf(cell.moisture), zone = esc(cell.zone);
-  const watered = r?.allocated > 0;                                  // the reading and estimate were taken before the water arrived
-  const readouts = [['Soil moisture', pct(cell.moisture), 'big']];
-  if (p) readouts.push([watered ? 'Sensor, start of cycle' : 'Sensor reading', pct(p.reading)], [watered ? 'Estimate, start of cycle' : "Agent's estimate", pct(p.level)]);
-  if (p && !watered) readouts.push(['In about 1 hour', pct(p.forecast)]);
-  // history of the plot's real moisture, plus the agent's forecast as a dashed line
+  const expanded = $('plot-context')?.open;
   const h = cell.history, n = Math.max(1, h.length - 1), x = i => i * 220 / n, y = v => (100 - v) * .72;
   const path = h.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(' ');
-  const fore = p && !watered ? `<path d="M220 ${y(h[h.length - 1]).toFixed(1)} L260 ${y(p.forecast).toFixed(1)}" fill="none" stroke="var(--water)" stroke-width="1.75" stroke-dasharray="4 3" vector-effect="non-scaling-stroke"/>` : '';
   const hours = (h.length - 1) * c.tick_minutes / 60;
   const est = p && `estimated it at ${pct(p.level)} and expected about ${pct(p.forecast)} in an hour`;
   let agent, mgr = 'Nothing to decide for this plot this cycle.';
+  const bdi = p?.bdi;
   if (!p) agent = `No cycles have run yet, so the ${zone} agent has not looked at this plot.`;
+  else if (bdi) agent = `${bdi.intention.reason} ${p.amount ? `Requested ${L(p.amount)}.` : 'Monitoring this cycle.'}`;
   else if (p.warming_up) agent = `The ${zone} agent has ${plural(p.readings, 'reading')} of this plot so far and waits for ${s.agent_config.min_readings} before acting, because one reading can be off by ±${c.sensor_noise.toFixed(1)} points.`;
   else if (p.option === 'wait') agent = Object.keys(p.options).length === 1 ? `The ${zone} agent ${est}, at field capacity, so it did not ask for water.`
     : p.forecast >= c.trigger ? `The ${zone} agent ${est}, above the ${c.trigger}% line, so it did not ask for water.`
@@ -240,20 +233,32 @@ function renderPlot() {
   if (r) mgr = r.status === 'approved' ? (s.assessment?.shortage ? 'Approved in full. Critical plots are served first, and there was enough left for this one.' : 'Approved in full. There was enough water for every request.')
     : r.status === 'adjusted' ? `Reduced to ${L(r.allocated)}. Water was short, so ${r.priority === 'critical' ? 'the critical plots shared what was in the tank' : 'critical plots were served first and the rest shared what was left'}.`
     : /empty/.test(r.reason) ? 'Rejected. The tank was empty.' : `Rejected. Water was short, and plots below ${c.critical}% needed all of it.`;
-  $('plot').innerHTML = `<div class="plot-head"><h2 id="plot-title"><span class="swatch" style="background:${rgb(soil(cell.moisture))}" aria-hidden="true"></span>
-      <span class="mono">${esc(cell.id)}</span> <span class="sub">${zone} zone</span></h2><span class="badge ${st}">${STATE_LABEL[st]}</span></div>
-    <div class="readouts">${readouts.map(([k, v, cls]) => `<div><div class="label">${k}</div><div class="v ${cls || ''}">${v}</div></div>`).join('')}</div>
-    <div><svg class="spark" role="img" viewBox="0 0 260 72" preserveAspectRatio="none" aria-label="${esc(cell.id)} over the last ${hours} hours, now ${pct(cell.moisture)}">
-      <rect x="0" y="${y(c.trigger)}" width="260" height="0.8" fill="var(--line-trigger)"/><rect x="0" y="${y(c.critical)}" width="260" height="0.8" fill="var(--line-critical)"/>
-      <path d="${path}" fill="none" stroke="var(--text)" stroke-width="1.75" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>${fore}</svg>
-      <div class="spark-cap"><span>${h.length > 1 ? `Last ${hours} h: ${pct(h[0])} → ${pct(cell.moisture)}` : 'No history yet'}</span><span>${fore ? "Dashed: the agent's forecast · " : ''}lines at ${c.trigger}% and ${c.critical}%</span></div></div>
-    ${watered ? `<p class="small soft">Watered this cycle: the sensor reading and the agent's estimate are from before the water arrived.</p>` : ''}
-    <div><div class="who">Zone agent</div><p class="said">${agent}</p></div>
-    <div><div class="who">Manager</div><p class="said">${mgr}</p></div>
-    <div class="hand"><button class="btn" data-event="water"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="var(--water)" stroke-width="1.5"><path d="M8 2c-2.4 3.2-3.8 5.2-3.8 7a3.8 3.8 0 007.6 0c0-1.8-1.4-3.8-3.8-7z"/></svg>Water by hand, +${L(s.environment.manual_water_litres)}</button>
-      <span class="small muted">Does not use the tank</span></div>
-    ${flash ? `<p class="flash">${esc(flash)}</p>` : ''}
-    <p class="footnote">Sensor readings are noisy (±${c.sensor_noise.toFixed(1)} points). Agents act on a smoothed estimate, so the plot's real moisture, its sensor reading and the agent's estimate can differ by a few points.</p>`;
+  if (r && s.assessment?.irrigation_plan) mgr = r.reason;
+  $('plot').innerHTML = `<div class="plot-head"><h2 id="plot-title" tabindex="-1">${esc(cell.id)} <span class="sub">${zone}</span></h2>
+    <span class="badge ${st}">${STATE_LABEL[st]}</span></div>
+    <div class="plot-summary">
+      <div><div class="label">Soil moisture</div><strong>${pct(cell.moisture)}</strong></div>
+      ${p ? `<div><div class="label">Forecast before watering</div><strong>${pct(p.forecast)}</strong></div>` : ''}
+    </div>
+    ${bdi ? `<div class="plot-decision">
+      <h3>Intention</h3>
+      <p><strong>${esc(bdi.intention.goal)}${bdi.intention.target == null ? '' : ` to ${pct(bdi.intention.target)}`}</strong> · ${esc(bdi.intention.transition)}</p>
+      <p class="soft">${esc(bdi.intention.reason)}</p>
+      ${bdi.shared_evidence ? `<p class="soft">Original proposal: ${L(bdi.proposed_litres)}. Revised after reports from ${esc(bdi.shared_evidence.zones.join(', '))}.</p>` : ''}
+    </div>` : `<p class="soft">${esc(agent)}</p>`}
+    ${p ? `<div class="plot-allocation"><span>Requested <b>${L(p.amount)}</b></span><span>Delivered <b>${L(r?.allocated || 0)}</b></span></div>` : ''}
+    <details class="disclosure" id="plot-context" ${expanded ? 'open' : ''}>
+      <summary>Plot history and readings</summary>
+      ${p ? `<p class="soft">Start of cycle: sensor ${pct(p.reading)}, estimate ${pct(p.level)} from ${plural(p.readings, 'reading')}.</p>` : ''}
+      ${bdi ? `<p class="soft">Goals: ${esc(bdi.desires.join(' · '))}. Active since cycle ${bdi.intention.since}; review at cycle ${bdi.intention.review_at}.</p>
+        ${bdi.belief.previous_allocation != null ? `<p class="soft">Previous allocation: ${L(bdi.belief.previous_allocation)}.</p>` : ''}` : ''}
+      ${r ? `<p class="soft">${esc(mgr)}</p>` : ''}
+      <div><svg class="spark" role="img" viewBox="0 0 220 72" preserveAspectRatio="none" aria-label="${esc(cell.id)} over the last ${hours} hours">
+        <path d="${path}" fill="none" stroke="var(--text)" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>
+        <div class="spark-cap">${hours ? `Last ${hours} h: ${pct(h[0])} → ${pct(cell.moisture)}` : 'No history yet'}</div></div>
+      <button class="btn" data-event="water">Water by hand · ${L(s.environment.manual_water_litres)}</button>
+      ${flash ? `<p class="flash">${esc(flash)}</p>` : ''}
+    </details>`;
 }
 
 // ---------- moisture over time ----------
@@ -329,9 +334,9 @@ function drawChart() {
 }
 
 // ---------- details: messages and decisions ----------
-const KINDS = [['all', 'All'], ['recommendation', 'Recommendations'], ['decision', 'Manager decisions'], ['zone-status', 'Zone status'], ['tank-status', 'Tank broadcasts']];
-const KIND_DOT = {recommendation: '#8D99A5', decision: '#5FA37E', 'zone-status': '#B5AC98', 'tank-status': 'var(--water)'};
-const KIND_ONE = {recommendation: 'Recommendation', decision: 'Manager decision', 'zone-status': 'Zone status', 'tank-status': 'Tank broadcast'};
+const KINDS = [['all', 'All'], ['recommendation', 'Recommendations'], ['decision', 'Manager decisions'], ['intention', 'Intention changes'], ['zone-evidence', 'Zone evidence'], ['shared-outlook', 'Shared outlook'], ['diagnostic-task', 'Diagnostic tasks'], ['irrigation-plan', 'Irrigation plans'], ['zone-status', 'Zone status'], ['tank-status', 'Tank broadcasts']];
+const KIND_DOT = {recommendation: '#8D99A5', decision: '#5FA37E', intention: '#8D99A5', 'zone-evidence': '#B5AC98', 'shared-outlook': 'var(--water)', 'diagnostic-task': '#B5AC98', 'irrigation-plan': 'var(--water)', 'zone-status': '#B5AC98', 'tank-status': 'var(--water)'};
+const KIND_ONE = {recommendation: 'Recommendation', decision: 'Manager decision', intention: 'Intention change', 'zone-evidence': 'Zone evidence', 'shared-outlook': 'Shared outlook', 'diagnostic-task': 'Diagnostic task', 'irrigation-plan': 'Irrigation plan', 'zone-status': 'Zone status', 'tank-status': 'Tank broadcast'};
 function renderMessages() {
   $('msg-filters').innerHTML = KINDS.map(([k, label]) => `<button data-filter="${k}" aria-pressed="${k === msgFilter}">${label}</button>`).join('');
   const ms = state.messages.filter(m => msgFilter === 'all' || m.kind === msgFilter);
@@ -358,7 +363,7 @@ function renderRows() {
     return `<tr><td>${r.tick}</td><td class="time">${clockAt(r.tick - 1)}</td><td class="cell-id">${esc(r.cell)}</td><td>${esc(r.zone)}</td>
       <td class="num">${pct(r.level)}</td><td class="num">${pct(r.forecast)}</td>
       <td>${r.priority === 'critical' ? '<span class="pill crit">Critical</span>' : '<span class="soft">Normal</span>'}</td>
-      <td>${r.option === 'full' ? 'Full refill' : 'Half refill'}, ${L(r.amount)}</td><td><span class="pill ${cls}">${dec}</span></td></tr>`; }).join('');
+      <td>${({full: 'Full refill', part: 'Half refill', protect: 'Protective dose'})[r.option]}, ${L(r.amount)}</td><td><span class="pill ${cls}">${dec}</span></td></tr>`; }).join('');
 }
 function exportCsv() {
   const q = v => `"${String(v).replace(/"/g, '""')}"`;
@@ -405,7 +410,7 @@ function renderRunsView() {
   $('saved-runs').innerHTML = runs.map(run => {
     const s = run.summary, d = s.latest_decisions || {};
     return `<tr><td><input type="checkbox" data-run-select="${run.id}" aria-label="Select ${esc(run.name)} for comparison" ${selectedRunIds.has(run.id) ? 'checked' : ''}></td>
-      <td><strong>${esc(run.name)}</strong></td><td>${esc(s.scenario_name || run.scenario)}</td><td>${esc(savedAt(run.saved_at_utc))}</td>
+      <td><strong>${esc(run.name)}</strong></td><td>${esc(s.scenario_name || run.scenario)} · ${POLICY_LABELS[s.policy] || 'Baseline'}</td><td>${esc(savedAt(run.saved_at_utc))}</td>
       <td class="num">${esc(runHours(s.simulated_hours))}</td><td class="num">${pct(s.average_moisture)}</td>
       <td class="num">${s.critical_plots} / ${s.plot_count}</td><td class="num">${L(s.used)}</td>
       <td class="num">${L(s.tank)}</td><td>${d.approved || 0} approved · ${d.adjusted || 0} adjusted · ${d.rejected || 0} rejected</td>
@@ -462,6 +467,7 @@ function renderRunComparison() {
     renderCompareChart('used', 'Irrigation applied', maxUsed, L, 0);
   $('compare-head').innerHTML = `<tr><th>Measure</th>${comparisonRuns.map(r => `<th>${esc(r.name)}<small>${esc(r.summary.scenario_name || r.scenario)}</small></th>`).join('')}</tr>`;
   const rows = [
+    ['Agent policy', r => POLICY_LABELS[r.summary.policy] || 'Baseline'],
     ['Duration', r => runHours(r.summary.simulated_hours)],
     ['Average moisture', r => pct(r.summary.average_moisture)],
     ['Plots below critical', r => `${r.summary.critical_plots} / ${r.summary.plot_count}`],
@@ -487,6 +493,7 @@ async function downloadSavedReport(id, button) {
 // ---------- views ----------
 function showView(v) {
   view = v;
+  $('demo').hidden = v !== 'walkthrough';
   $('farm-view').hidden = v !== 'farm'; $('details-view').hidden = v !== 'details'; $('runs-view').hidden = v !== 'runs';
   for (const [id, value] of [['view-farm','farm'],['view-details','details'],['view-runs','runs']]) {
     $(id).toggleAttribute('aria-current', v === value);
@@ -496,51 +503,124 @@ function showView(v) {
   if (v === 'runs') loadRuns();
 }
 
-// ---------- guided demo: the project's four scripted steps, captions built from the run ----------
-const below = s => s.cells.filter(c => c.moisture < s.config.trigger).length;
-const lastDay = s => s.logs.filter(r => r.tick > s.tick - DAY());
-const counts = rs => ({ok: rs.filter(r => r.status === 'approved').length, cut: rs.filter(r => r.status === 'adjusted').length, no: rs.filter(r => r.status === 'rejected').length});
-let evapBefore = 0;                                       // soil evaporation total at the start of the last simulated day
-const DEMO = [
-  {title: 'A healthy farm', run: async () => { await api('reset', {scenario: 'healthy'}); await api('step', {cycles: DAY() / 2}); },
-   caption: (a, b) => { const c = counts(b.logs);
-     return `${L(b.supply_per_day)} flows into the tank every day, about what the farm uses. A few plots start just under the ${b.config.trigger}% line, so their agents ask for water within minutes and the Manager approves: ${c.ok} refills in 12 hours. ` +
-       `The ${L(b.capacity)} tank is a buffer: it dips as refills go out and the supply tops it back up. It holds ${L(b.tank)} now.`; }},
-  {title: 'One zone dries out', run: async () => { await api('reset', {scenario: 'one-zone'}); await api('step', {cycles: 12}); },
-   figures: (a, b) => [['Given to North, last 6 h', b.logs.filter(r => r.zone === 'North').reduce((t, r) => t + r.allocated, 0), 'water'],
-     ['North still needs, to reach field capacity', b.cells.filter(c => c.zone === 'North').reduce((t, c) => t + (b.config.target - c.moisture) * b.config.litres_per_point, 0), '']],
-   caption: (a, b) => { const c = counts(b.logs.filter(r => r.zone !== 'North'));
-     return `North starts parched, with plots below ${b.config.critical}%, while the rest of the farm is fine: a local problem. North's agent asks for far more than the tank holds, so the Manager serves North's critical plots first and shares each cycle's water between them` +
-       `${c.no + c.cut ? `; ${c.no + c.cut} requests from other zones were cut back or waited` : ''}. Supply is 1.5 times the quota here, and North recovers over the next day.`; }},
-  {title: 'A heatwave causes a shortage', run: async () => { await api('reset', {scenario: 'heatwave'});
-     for (let d = 0; d < 6; d++) { evapBefore = state.evaporated; await api('step', {cycles: DAY()}); if (lastDay(state).some(r => r.status !== 'approved')) break; } },
-   figures: (a, b) => [['Lost to evaporation, last day', b.evaporated - evapBefore, ''], ['Supplied to the tank, last day', b.supply_per_day, 'water']],
-   caption: (a, b) => { const c = counts(lastDay(b));
-     return `From day 2 the farm is hot and dry (+${b.environment.heatwave_extra_temp} °C and no rain, shaded on the chart), so plots dry much faster than the supply refills the tank. ` +
-       `By ${clockAt(b.tick - 1).split(' · ')[0]} the tank can't cover every request: that day the Manager approved ${c.ok} and cut back ${c.cut}${c.no ? `, rejected ${c.no}` : ''}, serving the driest plots first.`; }},
-  {title: 'Recovery', run: async () => { const hw = state.events.find(e => e.kind === 'heatwave'); const goal = (hw ? hw.until : state.tick) + 2 * DAY();
-     while (state.tick < goal) await api('step', {cycles: Math.min(DAY(), goal - state.tick)}); },
-   caption: (a, b) => { const c = counts(lastDay(b)), hw = b.events.find(e => e.kind === 'heatwave');
-     return `The heat breaks ${hw ? `at ${clockAt(hw.until)}` : ''}. Demand falls back to about the supply, the tank recovers to ${L(b.tank)}, and in the last day the Manager approved ${c.ok} of ${c.ok + c.cut + c.no} requests` +
-       `${c.cut + c.no ? '' : ' in full'}. The agents are back to routine top-ups.`; }},
+// ---------- guided walkthrough: reveal one recorded cycle at the reader's pace ----------
+const WALKTHROUGH = [
+  {label: 'Meet the farm', title: 'Four zones share one tank',
+    caption: 'Every plot has its own soil moisture. A software agent watches each zone and suggests watering. A Manager coordinates the four zones because they all draw from the same tank.',
+    takeaway: 'In this example all four zones could use water, but North starts in the most urgent condition.'},
+  {label: 'Read the soil', title: 'An agent starts with a sensor reading',
+    caption: 'Follow one plot in East. Its sensor gives an imperfect reading. We can see the true soil moisture in the simulator, while East has to estimate it from observations.',
+    takeaway: 'The reading is evidence the agent can use. The true moisture shown here is visible to the viewer.'},
+  {label: 'Make a plan', title: 'East considers a small refill',
+    caption: 'East estimates the plot’s moisture and forecasts where it may be in an hour. Based on that forecast, it initially intends to apply a protective dose.',
+    takeaway: 'This is BDI in action: East forms a belief, weighs its goals, and chooses an intention.'},
+  {label: 'Share evidence', title: 'North reports a more urgent need',
+    caption: 'Each zone sends evidence to the Manager. North reports plots in critical condition. The Manager combines the four reports and tells the agents what the farm can afford.',
+    takeaway: 'East can now judge its own request in the context of the whole farm.'},
+  {label: 'Revise the plan', title: 'East decides its plot can wait',
+    caption: 'East learns that the urgent requests can use the available tank. Its own plot is forecast to stay outside critical moisture until the next review, so East defers its dose for this cycle.',
+    takeaway: 'The shared report changes East’s proposal before the Manager allocates water.'},
+  {label: 'Allocate water', title: 'The Manager fits the requests to the tank',
+    caption: 'The Manager checks the final requests. Critical plots share the water first. When the tank cannot cover all of their requests, the Manager reduces those doses.',
+    takeaway: 'Only approved water is applied to the farm.'},
+  {label: 'See the result', title: 'The soil changes. The agents observe again.',
+    caption: 'Irrigation and weather change the soil over the half-hour. The next sensor readings give each zone fresh evidence, including whether an intention should be kept or revised.',
+    takeaway: 'You’ve followed one cycle: observe, plan, share, revise, act, and check the result.'},
 ];
-let demoStep = -1;
-async function demoGo(i) {
-  if (i >= DEMO.length) return demoExit();
-  pause(); if (view !== 'farm') showView('farm');
-  demoStep = i; const d = DEMO[i]; $('demo').hidden = false;
-  $('demo-step').textContent = `Guided demo · step ${i + 1} of ${DEMO.length}`;
-  $('demo-bars').innerHTML = DEMO.map((_, k) => `<i class="${k <= i ? 'on' : ''}"></i>`).join('');
-  $('demo-title').textContent = d.title; $('demo-caption').textContent = 'Running…'; $('demo-figures').replaceChildren(); $('demo-next').disabled = true;
-  const before = state; await d.run();
-  $('demo-caption').textContent = d.caption(before, state);
-  for (const [label, v, cls] of d.figures ? d.figures(before, state) : []) {
-    const t = document.createElement('div'), k = document.createElement('div'), n = document.createElement('div');
-    t.className = 'tile'; k.className = 'label'; k.textContent = label; n.className = 'v ' + cls; n.textContent = L(v); t.append(k, n); $('demo-figures').append(t);
+let demoStep = 0;
+let walkthrough = null;
+
+async function startWalkthrough() {
+  pause();
+  demoStep = 0;
+  showView('walkthrough');
+  renderWalkthrough();
+  if (walkthrough) return;
+  try {
+    const response = await fetch('/api/walkthrough');
+    if (!response.ok) throw new Error('The server could not prepare the example.');
+    const run = await response.json();
+    const after = run.after;
+    const east = after.cells.find(cell => cell.zone === 'East' && cell.plan?.bdi?.shared_evidence);
+    const northDecision = after.requests.find(request => request.zone === 'North' && request.allocated > 0);
+    const north = after.cells.find(cell => cell.id === northDecision?.cell);
+    if (!east || !north) throw new Error('The example did not produce the expected decisions.');
+    walkthrough = {before: run.before, after, east, north, northDecision};
+    if (view === 'walkthrough') renderWalkthrough();
+  } catch (error) {
+    if (view !== 'walkthrough') return;
+    $('demo-figures').textContent = error.message;
+    $('demo-next').textContent = 'Retry';
+    $('demo-next').disabled = false;
   }
-  $('demo-next').disabled = false; $('demo-next').textContent = i === DEMO.length - 1 ? 'Finish' : 'Next';
 }
-function demoExit() { demoStep = -1; $('demo').hidden = true; }
+
+function renderWalkthrough() {
+  const step = WALKTHROUGH[demoStep];
+  const final = demoStep === WALKTHROUGH.length - 1;
+  $('demo-step').textContent = `Step ${demoStep + 1} of ${WALKTHROUGH.length}`;
+  $('demo-steps').innerHTML = WALKTHROUGH.map(({label}, index) =>
+    `<li${index === demoStep ? ' aria-current="step"' : ''}>${esc(label)}</li>`).join('');
+  $('demo-title').textContent = step.title;
+  $('demo-caption').textContent = step.caption;
+  $('demo-takeaway').textContent = step.takeaway;
+  $('demo-back').disabled = demoStep === 0;
+  $('demo-next').disabled = !walkthrough;
+  $('demo-next').textContent = final ? 'Return to farm' : walkthrough ? `Next: ${WALKTHROUGH[demoStep + 1].label}` : 'Preparing example…';
+  $('demo-figures').innerHTML = walkthrough ? walkthroughFigures() : '';
+  $('demo-title').focus({preventScroll: true});
+  window.scrollTo(0, 0);
+}
+
+function walkthroughFigures() {
+  const {before, after, east, north, northDecision} = walkthrough;
+  const plan = east.plan, bdi = plan.bdi, outlook = after.assessment.shared_outlook;
+  const card = (label, value, detail = '') => `<div class="walkthrough-metric"><span>${esc(label)}</span>
+    <strong>${esc(value)}</strong>${detail ? `<small>${esc(detail)}</small>` : ''}</div>`;
+  const cards = (...items) => `<div class="walkthrough-metrics">${items.join('')}</div>`;
+
+  switch (demoStep) {
+    case 0:
+      return `<figure class="walkthrough-map" aria-label="Four zones and their shared water tank">
+        ${after.zone_names.map(zone => `<div class="walkthrough-zone${zone === 'North' ? ' urgent' : ''}">
+          <strong>${esc(zone)}</strong><span>${zone === 'North' ? 'Critically dry' : 'Moderately dry'}</span></div>`).join('')}
+        <figcaption>Shared tank <strong>${L(outlook.tank)}</strong></figcaption>
+      </figure>`;
+    case 1:
+      return cards(card(`${east.id} · actual soil moisture`, pct(before[east.id]), 'Before watering'),
+        card('Sensor reading', pct(plan.reading), 'What East observes'));
+    case 2:
+      return cards(card('Estimated moisture', pct(plan.level), `Based on ${plural(plan.readings, 'reading')}`),
+        card('Forecast in one hour', pct(plan.forecast), 'If no more water is added'),
+        card('Initial proposal', L(bdi.proposed_litres), 'Protective dose'));
+    case 3:
+      return cards(card('North’s urgent requests', L(outlook.reports.find(report => report.zone === 'North').urgent_demand)),
+        card('Available in the tank', L(outlook.tank)),
+        card('All urgent requests', L(outlook.urgent_demand), 'Reports combined by the Manager'));
+    case 4:
+      return cards(card(`${east.id} · before sharing`, L(bdi.proposed_litres), 'Apply a protective dose'),
+        card(`${east.id} · after sharing`, L(plan.amount), 'Defer and check again next cycle'));
+    case 5:
+      return cards(card(`${north.id} · requested`, L(northDecision.amount)),
+        card(`${north.id} · delivered`, L(northDecision.allocated)),
+        card('Water remaining', L(after.tank), 'After allocation'));
+    case 6:
+      return cards(card(`${north.id} · soil moisture`, `${pct(before[north.id])} → ${pct(north.moisture)}`, `${L(northDecision.allocated)} delivered`),
+        card(`${east.id} · soil moisture`, `${pct(before[east.id])} → ${pct(east.moisture)}`, 'Refill deferred'));
+  }
+}
+
+function advanceWalkthrough() {
+  if (!walkthrough) return startWalkthrough();
+  if (demoStep === WALKTHROUGH.length - 1) return exitWalkthrough();
+  demoStep++;
+  renderWalkthrough();
+}
+
+function exitWalkthrough() {
+  showView('farm');
+  $('demo-start').focus();
+}
 
 // ---------- wiring ----------
 document.addEventListener('click', e => {
@@ -552,18 +632,28 @@ document.addEventListener('click', e => {
     const kind = t.dataset.event;
     return api('event', {type: kind, cell: selected}).then(() => { if (kind === 'water' && state.events[0]?.kind === 'water') { flash = state.events[0].text; renderPlot(); } });
   }
-  if (t.dataset.cell) { selected = t.dataset.cell; flash = ''; render(); }
+  if (t.dataset.cell) {
+    selected = t.dataset.cell;
+    flash = '';
+    render();
+    const plot = $('plot-title');
+    plot.focus({preventScroll: true});
+    plot.scrollIntoView({block: 'nearest'});
+  }
   if (t.dataset.speed) { speedIdx = +t.dataset.speed; if (timer) { pause(); play(); } else renderControls(); }
   if (t.dataset.filter) { msgFilter = t.dataset.filter; renderMessages(); }
   if (t.dataset.action === 'refill') api('refill', {});
 });
-const reset = () => { pause(); selected = null; flash = ''; api('reset', {scenario: $('scenario').value}); };
+const reset = () => { pause(); selected = null; flash = ''; api('reset', {scenario: $('scenario').value, policy: $('policy').value}); };
 $('run').onclick = play;
 $('step').onclick = () => { pause(); api('step', {cycles: 1}); };
 $('skip').onclick = () => { pause(); api('step', {cycles: DAY()}); };
-$('reset').onclick = reset; $('scenario').onchange = reset;
+$('reset').onclick = reset; $('scenario').onchange = reset; $('policy').onchange = reset;
 $('refill').onclick = () => api('refill', {});
-$('demo-start').onclick = () => demoGo(0); $('demo-next').onclick = () => demoGo(demoStep + 1); $('demo-exit').onclick = demoExit;
+$('demo-start').onclick = startWalkthrough;
+$('demo-next').onclick = advanceWalkthrough;
+$('demo-back').onclick = () => { if (demoStep > 0) { demoStep--; renderWalkthrough(); } };
+$('demo-exit').onclick = exitWalkthrough;
 $('view-farm').onclick = () => showView('farm'); $('view-details').onclick = () => showView('details'); $('view-runs').onclick = () => showView('runs');
 $('save-run').onclick = saveCurrentRun; $('refresh-runs').onclick = loadRuns;
 $('compare-runs').onclick = () => { renderRunComparison(); $('compare-panel').scrollIntoView({behavior:'smooth',block:'start'}); };
@@ -581,5 +671,6 @@ document.addEventListener('change', e => {
 for (const id of ['search', 'priority', 'zone-filter']) $(id).addEventListener('input', renderRows);
 $('export').onclick = exportCsv;
 $('report-export').onclick = exportReport;
-let resizeTimer; window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (state && view === 'farm') drawChart(); }, 100); });
+$('moisture-history').addEventListener('toggle', () => { if (state && $('moisture-history').open) drawChart(); });
+let resizeTimer; window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (state && view === 'farm' && $('moisture-history').open) drawChart(); }, 100); });
 showPlay(); api('state');

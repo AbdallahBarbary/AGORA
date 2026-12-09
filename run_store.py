@@ -41,6 +41,7 @@ class RunStore:
         tick_minutes = int(config.get('tick_minutes', 30))
         return {
             'scenario_name': state.get('scenarios', {}).get(state.get('scenario'), state.get('scenario', 'Unknown')),
+            'policy': state.get('policy', 'baseline'),
             'simulated_hours': int(state.get('tick', 0)) * tick_minutes / 60,
             'average_moisture': average,
             'critical_plots': critical,

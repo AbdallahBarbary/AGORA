@@ -320,7 +320,7 @@ class EngineTests(unittest.TestCase):
             with self.assertRaises(ValueError): Farm().advance(bad)
     def test_scenario_names_and_top_up(self):
         self.assertEqual(set(SCENARIO_NAMES),set(SCENARIOS)); self.assertEqual(Farm().state()['scenarios'],SCENARIO_NAMES)
-        self.assertEqual(list(SCENARIOS),['healthy','one-zone','heatwave','shortage'])
+        self.assertEqual(list(SCENARIOS),['healthy','one-zone','heatwave','shortage','shared-shortage'])
         f=Farm('shortage'); start=f.tank; f.refill(50_000)                # a top-up only fills the tank to capacity
         self.assertEqual((f.tank,f.added),(f.capacity,f.capacity-start)); self.assertIn('did not fit',f.events[0]['text'])
         f.refill(); self.assertEqual((f.tank,f.added),(f.capacity,f.capacity-start))

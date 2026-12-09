@@ -15,50 +15,70 @@
   <div class="wrap topbar-in">
     <div class="brand">
       <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20"><path d="M10 2.5c-3 4-4.6 6.4-4.6 8.6a4.6 4.6 0 009.2 0c0-2.2-1.6-4.6-4.6-8.6z" fill="var(--water)"/></svg>
-      <span class="brand-name">AGORA</span><span class="brand-sub">Smart-farm irrigation</span>
+      <span class="brand-name">AGORA</span>
     </div>
     <nav class="views" aria-label="Views">
       <button id="view-farm" aria-current="page">Farm</button>
       <button id="view-details">Details</button>
       <button id="view-runs">Run history</button>
     </nav>
-    <p class="tagline">Simulated farm · weather fitted to NOAA data · rule-based agents</p>
-    <button id="demo-start" class="btn">Start guided demo</button>
   </div>
 </header>
 
 <div class="wrap page">
   <div id="error" role="alert" hidden></div>
 
-  <section id="demo" class="card demo" aria-label="Guided demo" aria-live="polite" hidden>
-    <div class="demo-text">
-      <div class="demo-progress"><span id="demo-step"></span><span class="demo-bars" id="demo-bars" aria-hidden="true"></span></div>
-      <h2 id="demo-title"></h2>
-      <p id="demo-caption"></p>
+  <main id="demo" class="walkthrough" aria-labelledby="demo-title" hidden>
+    <aside class="walkthrough-sidebar" aria-label="Walkthrough steps">
+      <p class="walkthrough-label">Guided walkthrough</p>
+      <ol id="demo-steps"></ol>
+    </aside>
+    <div class="walkthrough-page card">
+      <div class="walkthrough-heading">
+        <p id="demo-step" class="walkthrough-label"></p>
+        <h1 id="demo-title" tabindex="-1"></h1>
+        <p id="demo-caption"></p>
+      </div>
+      <div id="demo-figures"></div>
+      <p id="demo-takeaway" class="walkthrough-takeaway"></p>
+      <div class="walkthrough-actions">
+        <button id="demo-exit" class="btn quiet">Exit walkthrough</button>
+        <button id="demo-back" class="btn">Back</button>
+        <button id="demo-next" class="btn primary">Next</button>
+      </div>
     </div>
-    <div class="demo-figures" id="demo-figures"></div>
-    <div class="demo-actions"><button id="demo-exit" class="btn">Exit</button><button id="demo-next" class="btn primary">Next</button></div>
-  </section>
+  </main>
 
   <main id="farm-view">
+    <section class="farm-intro" aria-labelledby="farm-title">
+      <div>
+        <h1 id="farm-title">One tank. Four farm zones.</h1>
+        <p>See how four software agents monitor the soil, share what they learn, and decide where a limited supply of water should go.</p>
+      </div>
+      <button id="demo-start" class="btn primary">Start guided walkthrough</button>
+    </section>
     <section class="card controls" aria-label="Simulation controls">
       <div class="ctl-row">
         <button id="run" class="btn primary play" aria-label="Play"></button>
         <button id="step" class="btn">Step one cycle</button>
-        <button id="skip" class="btn">Skip one day</button>
-        <div class="segmented" role="group" aria-label="Speed"><span class="seg-label">Speed</span><span id="speeds"></span></div>
         <div class="ctl-readouts">
-          <div><div class="label">Simulated clock</div><div class="mono big" id="clock"></div></div>
-          <div><div class="label">Air temperature</div><div class="mono big" id="temp"></div></div>
-          <button id="reset" class="btn">Reset</button>
+          <time class="mono" id="clock" aria-label="Simulated clock"></time>
+          <span id="temp" class="soft" aria-label="Air temperature"></span>
         </div>
       </div>
-      <div class="ctl-row ruled">
+      <div class="ctl-row">
         <label class="inline"><span class="strong">Scenario</span><select id="scenario"></select></label>
-        <span class="label">Changing the scenario resets the simulation</span>
+        <label class="inline"><span class="strong">Agent policy</span><select id="policy"><option value="baseline">Baseline</option><option value="bdi">BDI</option><option value="planning">BDI + planning</option></select></label>
       </div>
-      <div class="ctl-row ruled events">
-        <span class="strong">Trigger an event</span>
+      <details class="disclosure">
+        <summary>Simulation options</summary>
+        <div class="ctl-row option-row">
+          <button id="skip" class="btn">Skip one day</button>
+          <button id="reset" class="btn">Reset</button>
+          <div class="segmented" role="group" aria-label="Speed"><span class="seg-label">Speed</span><span id="speeds"></span></div>
+        </div>
+        <p class="note">Changing the scenario or policy restarts the simulation.</p>
+      <div class="ctl-row option-row events" aria-label="Trigger an event">
         <button class="btn event" data-event="heatwave">
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="var(--heat-icon)" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>
           <span><span class="ev-name">Heatwave</span><span class="ev-sub" id="ex-heatwave"></span></span></button>
@@ -71,42 +91,45 @@
         <button class="btn event" data-event="pump">
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="var(--pump-icon)" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/><path d="M4.2 4.2l7.6 7.6"/></svg>
           <span><span class="ev-name">Pump failure</span><span class="ev-sub" id="ex-pump"></span></span></button>
-        <div class="active-events"><span class="label">Active events</span><span id="active-events"></span></div>
       </div>
+      </details>
+      <div id="active-events" aria-label="Active events"></div>
     </section>
 
     <div class="row">
       <section class="card field-card" aria-labelledby="field-title">
         <div class="card-head">
-          <h2 id="field-title">The field <span class="sub" id="field-sub"></span></h2>
-          <div class="legend" aria-label="Legend" id="legend"></div>
+          <h2 id="field-title">The field</h2>
+          <span class="soft" id="field-tank"></span>
         </div>
-        <p class="note" id="field-note"></p>
+        <div class="legend" aria-label="Soil moisture legend" id="legend"></div>
         <div class="field-scroll"><div class="field" id="field"></div></div>
       </section>
 
       <div class="side">
-        <section class="card" aria-labelledby="mgr-title">
-          <div class="card-head"><h2 id="mgr-title">What the Manager is doing</h2><span class="mono small muted" id="cycle-label"></span></div>
-          <div id="manager" aria-live="polite"></div>
-        </section>
-        <section class="card" aria-labelledby="tank-title">
-          <div class="card-head"><h2 id="tank-title">Water tank</h2><span class="small soft" id="tank-ref"></span></div>
-          <div id="tank"></div>
-        </section>
-        <section class="card" aria-labelledby="plot-title" aria-live="polite">
+        <section class="card plot-card" aria-labelledby="plot-title">
           <div id="plot"></div>
         </section>
+        <details class="card disclosure" id="plan-panel" hidden>
+          <summary>Irrigation plan <span class="small soft" id="plan-status"></span></summary>
+          <div id="plan-content"></div>
+        </details>
+        <details class="card disclosure">
+          <summary>Manager overview <span class="mono small muted" id="cycle-label"></span></summary>
+          <div id="manager" aria-live="polite"></div>
+        </details>
+        <details class="card disclosure">
+          <summary>Water tank <span class="small soft" id="tank-ref"></span></summary>
+          <div id="tank"></div>
+        </details>
       </div>
     </div>
 
-    <section class="card" aria-labelledby="chart-title">
-      <div class="card-head">
-        <h2 id="chart-title">Moisture over time <span class="sub">zone averages</span></h2>
-        <div class="chart-legend" id="chart-legend"></div>
-      </div>
+    <details class="card disclosure" id="moisture-history">
+      <summary>Moisture history</summary>
+      <div class="chart-legend" id="chart-legend"></div>
       <div class="chart" id="chart"><div class="chart-tip" id="chart-tip" hidden></div></div>
-    </section>
+    </details>
   </main>
 
   <main id="details-view" hidden>

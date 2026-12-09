@@ -18,6 +18,59 @@ Run checks with `python -m unittest -v` from this directory. Re-derive the FITTE
 
 ## Moisture scale
 
+The dashboard's **Agent policy** selector offers **Baseline**, **BDI**
+(belief–desire–intention), and **BDI + planning**. Select BDI, step the simulation, and click a plot to see
+its estimated and forecast moisture, goals, active intention, and whether that
+intention was adopted, retained, revised, or completed. In **Details**, use
+**Intention changes** to see transitions sent to the Manager. Switching policies
+starts the scenario again from its seed. The guided walkthrough uses BDI in a separate example run.
+
+BDI zones currently choose a protective dose by balancing squared forecast
+moisture deficit against water cost, with monitoring as the alternative. They
+retain their goal while it is still useful and check it against the next
+observation and the Manager's allocation. The Manager still uses the existing
+allocation policy for final proposals. Before allocation, every BDI zone reports
+dry plots, downward trends, and urgent demand using the same code. The Manager
+shares an outlook based on those reports and observed tank inflow. A zone can
+defer a noncritical dose for a cycle when the shared outlook shows that urgent
+requests, including those from another zone, can exhaust the tank. The selected
+plot shows the original proposal and why it changed. Use **Zone evidence** and
+**Shared outlook** in Details to inspect the exchange.
+
+For a first-step example, select **Competing water needs** in BDI mode. North
+starts critically dry and the other zones start moderately dry. After one step,
+inspect an East, West, or South plot and look for a deferred protective dose.
+
+To see plan repair, select **BDI + planning** and **Competing water needs**.
+Click **Step one cycle**, then open **Irrigation plan**. The Manager compares
+four-hour schedules using the zone forecasts, the tank balance, and the last
+observed inflow. Only the first row is executed. Then choose **Pump failure** in
+Simulation options and step again. The Manager checks the unfinished schedule
+against the new supply and proposals, and shows how much of the old schedule was
+still pending when it was revised. The forecast assumes the observed inflow
+continues until the next observation. This is a planning policy that requires
+no model training. The introductory walkthrough remains available for plain BDI.
+
+In **BDI + planning**, new patterns of zone stress also trigger a **Contract Net**
+investigation. The Manager calls for proposals, the four zones bid or refuse,
+and the winning zone reports which dry plots share an edge. The report helps
+distinguish clustered readings from isolated ones, while leaving the cause
+undetermined from moisture alone. Open **Manager overview** for the finding
+and **Details → Diagnostic tasks** for the conversation. The current incident
+is kept until the set of affected zones changes. The protocol uses the same
+zone code in North, East, West, and South and runs locally.
+
+The Manager overview also shows **diagnostic findings** in BDI + planning.
+Each BDI zone shares its own simulated air temperature and relative humidity
+reading. The Manager compares those readings with the time-of-day reference
+and allows for sensor error before asking whether several zones corroborate
+hotter, drier conditions. Measured tank inflow is checked separately against
+the scheduled supply. Both findings can appear in the same cycle. A soil
+cluster by itself leaves the cause undetermined. The humidity model is a
+synthetic observation for this exercise and does not change the soil-drying
+equations. To try the cases, open **Manager overview**, trigger **Heatwave**
+or **Pump failure** in Simulation options, and step one cycle.
+
 Moisture is **percent of available water**: 0 = wilting point, 100 = field capacity. A cell is healthy at 60% or more, needs water below 60% (40% of its available water used up, the FAO-56 tomato depletion fraction), and is critical below 30%. Irrigation refills to 100%. One point is 1% of a cell's available water, which is 112 L.
 
 ## The dashboard
@@ -50,18 +103,17 @@ Thresholds, sizes, names and amounts on screen come from the server's settings. 
 
 **Events** (in the controls, any time): **Heatwave** (+10 °C for 2 days), **Drought** (no rain, drying ×1.5 for 3 days), **Pump failure** (no supply into the tank for 1 day) and **Top up tank** (adds 5,000 L, up to the tank's capacity). In the selected-plot panel, **Water by hand** adds 1,000 L to one plot without using the tank.
 
-**Guided demo.** Press **Start guided demo** (top right). It walks through four steps, each with a caption explaining what to notice. The numbers in the captions are read from the run as it happens:
-
-1. **A healthy farm.** The supply matches the farm's use. A few plots start just under the line, their agents ask within minutes and the Manager approves every request, while the tank dips and refills.
-2. **One zone dries out.** North starts parched: a local problem. The Manager serves North's critical plots first and shares the water between them while the other zones wait their turn; two figures compare what North asked for with what it got.
-3. **A heatwave causes a shortage.** The Heatwave week scenario runs until the Manager first has to cut back requests (day 5), showing the day's evaporation next to the supply.
-4. **Recovery.** The run continues to two days after the heat breaks: demand falls back to about the supply, the tank recovers and requests are approved again.
+**Guided walkthrough.** Choose **Start guided walkthrough** at the top of the
+Farm view. Seven screens explain the farm, sensor reading, first proposal,
+shared evidence, revised proposal, allocation, and outcome. **Back** and **Next**
+reveal one stage of the same recorded BDI cycle at a time. The example runs in
+a separate farm, so opening or leaving it does not reset the live run.
 
 **Playback.** Each cycle is 30 simulated minutes, whatever the speed:
 
 | Speed | Wall-clock |
 |---|---|
-| Slow | 1 cycle a second (a day in 48 s) |
+| Slow (default) | 1 cycle every 3 seconds (a day in 144 s) |
 | Normal | 4 cycles a second (a day in 12 s) |
 | Fast | a day in 4 s |
 
@@ -130,7 +182,7 @@ Every tunable number in the project, taken from the code (`engine.py` `Config`, 
 | Water price | ×1 when the tank is full (30,000 L), rising to ×3 when empty | ASSUMPTION | A full tank counts as plentiful | `comfortable_tank`, `scarcity_price` |
 | Forecasting | 1 h ahead; 96-reading (2-day) window; trend from 48 readings; act from 4 readings unless critical; part of the gap = ½ | ASSUMPTION | | `AgentConfig` |
 | Feed folding | an unchanged repeat within 6 cycles (3 h) folds into one entry | ASSUMPTION | | `MessageBus.fold_cycles` |
-| Guided demo | Healthy farm 12 h; One zone dries out 6 h; Heatwave week until the first cut-back; then 2 days after the heat breaks | ASSUMPTION (demo setting) | | `web/app.js` `DEMO` |
+| Guided walkthrough | One BDI cycle in Competing water needs, revealed in seven manual steps | ASSUMPTION (example setting) | | `server.py` `walkthrough` |
 
 ### Numbers still without a label or a precise source
 

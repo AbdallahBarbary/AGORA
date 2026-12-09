@@ -9,6 +9,13 @@ from run_store import RunStore
 farm=Farm(); lock=Lock(); root=Path(__file__).parent/'web'
 run_store=RunStore(Path(__file__).with_name('agora_runs.sqlite3'))
 
+def walkthrough():
+    """Capture one reproducible BDI cycle in a farm separate from the live dashboard."""
+    example = Farm('shared-shortage', policy='bdi')
+    before = {cell['id']: cell['moisture'] for cell in example.cells}
+    return {'before': before, 'after': example.step()}
+
+
 def _send_saved_pdf(handler, snapshot, filename):
     """Send a PDF for a saved run without changing the current-run report route."""
     try:
@@ -32,6 +39,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path=='/api/state':
             with lock: return self.respond(farm.state())
+        if self.path=='/api/walkthrough':
+            return self.respond(walkthrough())
         if self.path=='/api/runs':
             return self.respond({'runs':run_store.list_runs()})
         if self.path=='/api/report.pdf':
@@ -65,7 +74,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(p.read_bytes())
     def do_POST(self):
         global farm
-        if self.headers.get('Origin') not in (None,'http://127.0.0.1:8765','http://localhost:8765'):
+        port = self.server.server_port
+        if self.headers.get('Origin') not in (None, f'http://127.0.0.1:{port}', f'http://localhost:{port}'):
             return self.respond({'error':'Origin rejected'},403)
         try:
             length=int(self.headers.get('Content-Length',0))
@@ -78,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond({'run':saved},201)
             with lock:
                 if self.path=='/api/step': farm.advance(data.get('cycles',1))
-                elif self.path=='/api/reset': farm=Farm(data.get('scenario','healthy'))
+                elif self.path=='/api/reset': farm=Farm(data.get('scenario','healthy'), policy=data.get('policy','baseline'))
                 elif self.path=='/api/refill': farm.refill(_litres(data.get('litres')))
                 elif self.path=='/api/event': farm.trigger(data.get('type'),data.get('cell'))
                 else: return self.respond({'error':'Not found'},404)
@@ -90,5 +100,11 @@ def _litres(value):
     if isinstance(value,bool) or not isinstance(value,(int,float)): raise ValueError('Litres must be a number')
     return value
 if __name__=='__main__':
-    print('AGORA running at http://127.0.0.1:8765',flush=True)
-    ThreadingHTTPServer(('127.0.0.1',8765),Handler).serve_forever()
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser(description='Serve the local AGORA dashboard.')
+    parser.add_argument('--port', type=int, default=8765)
+    args = parser.parse_args()
+    with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as http:
+        print(f'AGORA running at http://127.0.0.1:{http.server_port}', flush=True)
+        http.serve_forever()

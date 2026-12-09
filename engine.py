@@ -4,9 +4,13 @@ from dataclasses import dataclass, asdict
 import random
 from environment import EnvironmentConfig, Weather, smooth_field, drying_scales
 from agents import AgentConfig, ZoneAgent, ManagerAgent, MANAGER
+from bdi import BDIZoneAgent
+from diagnostics import ContractNet, diagnose
 from messaging import MessageBus
+from planning import IrrigationPlanner
 
 ZONES = ('North', 'East', 'West', 'South')
+POLICIES = {'baseline': ZoneAgent, 'bdi': BDIZoneAgent, 'planning': BDIZoneAgent}
 EVENTS = ('heatwave', 'drought', 'pump', 'water')
 # Scenarios: ASSUMPTIONS (scenario settings). `supply` scales the daily water quota, `tank` is the
 # starting fill as a share of capacity, `moisture` the starting range (% of available water) and
@@ -14,10 +18,13 @@ EVENTS = ('heatwave', 'drought', 'pump', 'water')
 # range starts just under the 60% line (55%; 50% in Water shortage), so a few plots need water in the first cycles.
 SCENARIO = {
     'healthy':  dict(name='Healthy farm', supply=1.0, tank=1.0, moisture=(55, 100)),
-    'one-zone': dict(name='One zone dries out', supply=1.5, tank=1.0, moisture=(55, 100), north=(18, 36)),
+    'one-zone': dict(name='One zone dries out', supply=1.5, tank=1.0, moisture=(55, 100),
+                     zone_moisture={'North': (18, 36)}),
     'heatwave': dict(name='Heatwave week', supply=1.0, tank=1.0, moisture=(55, 100),
                      events=((48, 'heatwave', 192), (48, 'drought', 192))),  # hot and dry, days 2-5
     'shortage': dict(name='Water shortage', supply=.5, tank=.25, moisture=(50, 90)),   # half the quota, a drier start
+    'shared-shortage': dict(name='Competing water needs', supply=1.0, tank=1.0, moisture=(44, 48),
+                            zone_moisture={'North': (18, 25)}),
 }
 SCENARIOS = tuple(SCENARIO)
 SCENARIO_NAMES = {k: v['name'] for k, v in SCENARIO.items()}
@@ -64,9 +71,31 @@ class SimulatedIrrigation:
             cell['moisture'] = min(100, cell['moisture']+allocations.get(cell['id'],0)/config.litres_per_point)
         return sum(allocations.values())
 
+
+class SimulatedAirSensor:
+    """Provide each zone with its own bounded measurement of shared farm weather."""
+
+    temperature_error = 0.5  # degrees Celsius
+    humidity_error = 3.0     # relative humidity percentage points
+
+    def __init__(self, seed):
+        self.rng = random.Random(f'{seed}-air-sensors')
+
+    def read(self, conditions, expected_temperature, expected_humidity):
+        temperature = conditions['temperature'] + self.rng.uniform(-self.temperature_error, self.temperature_error)
+        humidity = conditions['humidity'] + self.rng.uniform(-self.humidity_error, self.humidity_error)
+        return dict(temperature=temperature, humidity=max(0.0, min(100.0, humidity)),
+                    expected_temperature=expected_temperature, expected_humidity=expected_humidity,
+                    temperature_error=self.temperature_error, humidity_error=self.humidity_error)
+
+
 class Farm:
-    def __init__(self, scenario='healthy', seed=42, config=None, env=None, agent_config=None):
+    def __init__(self, scenario='healthy', seed=42, config=None, env=None, agent_config=None, *, policy='baseline'):
         if scenario not in SCENARIOS: raise ValueError('Unknown scenario')
+        if policy not in POLICIES: raise ValueError('Unknown agent policy')
+        self.policy = policy
+        self.planner = IrrigationPlanner() if policy == 'planning' else None
+        self.diagnostics = ContractNet() if self.planner is not None else None
         self.config=config or Config(); self.rng=random.Random(seed)
         self.env=env or EnvironmentConfig(); self.weather=Weather(self.env,self.config.tick_minutes,seed); self.conditions=None
         self.scenario=scenario; self.plan=SCENARIO[scenario]; self.tick=0; self.used=0; self.logs=[]; self.last=[]; self.assessment=None
@@ -78,17 +107,19 @@ class Farm:
         self.evaporated=0.0; self.rain_kept=0.0   # litres, whole farm, since the start (soil water balance)
         self.zone_history=[]   # [tick, average moisture per zone in ZONES order], for the dashboard chart
         self.sensor=SimulatedSensor(); self.actuator=SimulatedIrrigation()
+        self.air_sensor = SimulatedAirSensor(seed)
         self.agent_config=agent_config or AgentConfig()
-        self.agents=[ZoneAgent(z,self.agent_config) for z in ZONES]; self.manager=ManagerAgent(self.agent_config)
+        self.agents=[POLICIES[policy](z,self.agent_config) for z in ZONES]; self.manager=ManagerAgent(self.agent_config)
         self.bus=MessageBus(); self.assessments={}
         for name in (MANAGER,*ZONES): self.bus.register(name)
         self.cells=[]; counts={z:0 for z in ZONES}
         field=smooth_field(self.rng,8,8,self.env.smoothing_passes)  # neighbours start with similar moisture
         scales=drying_scales(self.rng,8,8,self.env)                # ...and dry at similar speeds
+        zone_moisture = self.plan.get('zone_moisture', {})
         for row in range(8):
             for col in range(8):
                 zone=ZONES[(row//4)*2+col//4]; counts[zone]+=1
-                low,high=self.plan['north'] if 'north' in self.plan and zone=='North' else self.plan['moisture']
+                low,high=zone_moisture.get(zone, self.plan['moisture'])
                 moisture=low+field[row][col]*(high-low)
                 self.cells.append(dict(id=f'{zone[0]}-{counts[zone]:02}',zone=zone,row=row,col=col,moisture=moisture,drying_scale=scales[row][col],history=[moisture]))
         self.readings=self.sensor.read(self.cells,self.rng,self.config)
@@ -97,15 +128,36 @@ class Farm:
     def step(self):
         for at,kind,ticks in self.plan.get('events',()):    # the scenario's scheduled events
             if self.tick==at: self.trigger(kind,ticks=ticks)
-        self.inflow()                               # the supply arrives before the Manager plans
+        observed_inflow = self.inflow()             # the supply arrives before the Manager plans
         conditions=self.weather.advance(self.tick)  # weather for the coming 30 minutes
         self.readings=self.sensor.read(self.cells,self.rng,self.config)
         cycle=self.tick+1
         # Agents talk only through the bus: Manager broadcasts the tank, zones recommend, Manager decides and replies.
         self.manager.announce(self.bus,cycle,self.tank)
-        self.assessments={a['cell']:a for agent in self.agents for a in agent.act(self.bus,cycle,self.cells,self.readings,self.config)}
-        review=self.manager.review(self.bus,cycle,self.tank)
+        if self.policy != 'baseline':
+            temperature = self.weather.typical_temperature(self.tick)
+            humidity = self.weather.typical_humidity(self.tick)
+            drafts = [agent.report_evidence(self.bus, cycle, self.cells, self.readings, self.config,
+                                            air=self.air_sensor.read(conditions, temperature, humidity))
+                      for agent in self.agents]
+            outlook = self.manager.collect_outlook(
+                self.bus, self.tank, observed_inflow, self.supply_per_cycle)
+            if self.diagnostics is not None:
+                self.investigate(cycle, drafts, outlook)
+                outlook['findings'] = diagnose(outlook)
+            self.manager.share_outlook(self.bus, cycle, outlook)
+            assessments = [a for agent, draft in zip(self.agents, drafts)
+                           for a in agent.finalize_proposals(self.bus, cycle, draft, self.config)]
+        else:
+            outlook = None
+            assessments = [a for agent in self.agents
+                           for a in agent.act(self.bus, cycle, self.cells, self.readings, self.config)]
+        self.assessments = {a['cell']: a for a in assessments}
+        review=self.manager.review(self.bus,cycle,self.tank, planner=self.planner,
+                                   inflow=observed_inflow, config=self.config)
         self.assessment=review['assessment']   # farm report: problem scope plus shortage reasoning
+        if outlook is not None:
+            self.assessment['shared_outlook'] = outlook
         used=self.actuator.apply(self.cells,review['allocations'],self.config)   # only approved water is applied
         self.tank=max(0,self.tank-used); self.used+=used; self.tick=cycle
         self.last=[dict(d,tick=cycle) for d in review['decisions']]
@@ -120,6 +172,19 @@ class Farm:
         self.logs=(self.last+self.logs)[:500]; self.conditions=conditions; self.record_zones()
         return self.state()
 
+    def investigate(self, cycle, drafts, outlook):
+        """Run the diagnostic message round before broadcasting the farm outlook."""
+        task = self.diagnostics.announce(self.bus, cycle, outlook)
+        if task is not None:
+            bids = [agent.bid_on_investigation(self.bus, cycle, draft, self.config)
+                    for agent, draft in zip(self.agents, drafts)]
+            winner = self.diagnostics.award(self.bus, cycle, task)
+            for agent, evidence in zip(self.agents, bids):
+                agent.report_investigation(self.bus, cycle, evidence)
+            self.diagnostics.collect_result(self.bus, cycle, task, winner)
+        if self.diagnostics.result is not None:
+            outlook['investigation'] = self.diagnostics.result
+
     def drying_rate(self, cell):
         """Points a cell loses per cycle at mean temperature: farm base rate × the cell's scale.
         The weather's drying factor then adjusts this for heat, rain and drought."""
@@ -128,9 +193,12 @@ class Farm:
     def inflow(self):
         """One cycle of the steady supply into the tank, unless the pump has failed. Water beyond
         the tank's capacity overflows and is lost."""
-        if self.pump_off_left: self.pump_off_left-=1; return
+        if self.pump_off_left:
+            self.pump_off_left -= 1
+            return 0.0
         room=self.capacity-self.tank; got=min(room,self.supply_per_cycle)
         self.tank+=got; self.supplied+=got; self.spilled+=self.supply_per_cycle-got
+        return self.supply_per_cycle
 
     def refill(self, amount=None):
         """Top up the shared tank by hand, up to its capacity; defaults to the dashboard's size."""
@@ -182,7 +250,7 @@ class Farm:
         return self.state()
 
     def state(self):
-        return dict(tick=self.tick,scenario=self.scenario,scenarios=SCENARIO_NAMES,tank=self.tank,used=self.used,added=self.added,manual=self.manual,events=self.events,
+        return dict(tick=self.tick,scenario=self.scenario,scenarios=SCENARIO_NAMES,policy=self.policy,tank=self.tank,used=self.used,added=self.added,manual=self.manual,events=self.events,
             capacity=self.capacity,supply_per_day=self.supply_per_cycle*(24*60)/self.config.tick_minutes,supplied=self.supplied,spilled=self.spilled,pump_off_left=self.pump_off_left,
             evaporated=self.evaporated,rain_kept=self.rain_kept,zone_names=ZONES,zone_history=self.zone_history,
             config=asdict(self.config),agent_config=asdict(self.agent_config),

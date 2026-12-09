@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from forecast import TrendForecaster
 
 MANAGER = 'Manager'
-OPTIONS = {'wait': 'Wait', 'part': 'Part of the gap', 'full': 'Full gap'}
+OPTIONS = {'wait': 'Wait', 'part': 'Part of the gap', 'full': 'Full gap', 'protect': 'Protective dose'}
 
 
 @dataclass(frozen=True)
@@ -52,17 +52,21 @@ class ZoneAgent:
         Returns the assessments so the dashboard can show each cell's forecast and scores."""
         self.read_inbox(bus, config)
         mine = [c for c in cells if c['zone'] == self.name]
-        assessments = [self.assess_cell(c['id'], readings[c['id']], config) for c in mine]
+        assessments = [self.assess_cell(c['id'], readings[c['id']], config, cycle=cycle) for c in mine]
+        self.publish_recommendations(bus, cycle, mine, assessments, config)
+        return assessments
+
+    def publish_recommendations(self, bus, cycle, mine, assessments, config):
         recommendations = [a for a in assessments if a['option'] != 'wait']
         for r in recommendations:
             bus.send(cycle, self.name, MANAGER, 'recommendation', r,
                      f"{r['cell']}: {OPTIONS[r['option']].lower()}, {r['amount']:,.0f} L ({r['priority']}). "
                      f"Forecast {r['forecast']:.1f}% in 1 h.", topic=r['cell'], signature=r['option'])   # repeats fold in the feed
-        status = self.zone_status(mine, {a['cell']: a['level'] for a in assessments}, config, len(recommendations))
+        levels = {a['cell']: a['level'] for a in assessments}
+        status = self.zone_status(mine, levels, config, len(recommendations))
         bus.send(cycle, self.name, MANAGER, 'zone-status', status,
                  f"{status['cells']} cells checked, {status['dry']} estimated below {config.trigger:g}%"
                  f"{' (stressed)' if status['stressed'] else ''}. {len(recommendations)} recommendations.")
-        return assessments
 
     def read_inbox(self, bus, config):
         """Take in the Manager's tank broadcast and last cycle's decisions."""
@@ -72,9 +76,8 @@ class ZoneAgent:
             elif m['kind'] == 'decision':
                 self.pending[m['body']['cell']] = m['body']['allocated'] / config.litres_per_point
 
-    def assess_cell(self, cell, reading, config):
-        """Record the reading, estimate the moisture now and about an hour ahead, and pick the
-        best-scoring option. The estimate (not the noisy raw reading) drives every decision."""
+    def observe(self, cell, reading, config):
+        """Update the reading history and return the current and projected moisture."""
         history = self.memory.setdefault(cell, [])
         history.append((reading, self.pending.pop(cell, 0.0)))
         del history[:-self.ac.forecast_window]
@@ -82,16 +85,21 @@ class ZoneAgent:
         horizon = max(1, round(self.ac.forecast_minutes / config.tick_minutes))
         level = self.forecaster.predict(readings, irrigation, 0)
         forecast = self.forecaster.predict(readings, irrigation, horizon)
-        priority = 'critical' if min(level, forecast) < config.critical else 'normal'
-        warming_up = len(history) < self.ac.min_readings and priority != 'critical'
+        return dict(cell=cell, zone=self.name, reading=reading, level=level, forecast=forecast,
+                    rate=(forecast - level) / horizon, readings=len(history),
+                    priority='critical' if min(level, forecast) < config.critical else 'normal')
+
+    def assess_cell(self, cell, reading, config, *, cycle=None):
+        """Pick the best-scoring option under the baseline policy."""
+        assessment = self.observe(cell, reading, config)
+        forecast = assessment['forecast']
+        warming_up = assessment['readings'] < self.ac.min_readings and assessment['priority'] != 'critical'
         gap = max(0.0, config.target - forecast) * config.litres_per_point   # litres to reach target
         litres = {'wait': 0.0, 'part': gap * self.ac.part_fraction, 'full': gap} if gap and not warming_up else {'wait': 0.0}
         options = {k: dict(litres=v, utility=self.utility(forecast, v, config)) for k, v in litres.items()}
         choice = max(options, key=lambda k: options[k]['utility'])   # ties keep the earlier, cheaper option
-        assessment = dict(cell=cell, zone=self.name, reading=reading, level=level, forecast=forecast,
-                          rate=(forecast - level) / horizon, option=choice, amount=options[choice]['litres'],
-                          utility=options[choice]['utility'], options=options, priority=priority,
-                          readings=len(history), warming_up=warming_up)
+        assessment.update(option=choice, amount=options[choice]['litres'],
+                          utility=options[choice]['utility'], options=options, warming_up=warming_up)
         assessment['rationale'] = self.rationale(assessment)
         return assessment
 
@@ -150,18 +158,65 @@ class ManagerAgent:
         bus.send(cycle, MANAGER, 'all', 'tank-status', dict(tank=tank, scarcity=scarcity, price=price),
                  f'Tank {tank:,.0f} L. Water is {mood}: price x{price:.2f}.')
 
-    def review(self, bus, cycle, tank):
+    def collect_outlook(self, bus, tank, observed_inflow, scheduled_inflow):
+        """Combine the current zone reports before receiving final proposals."""
+        reports = [m['body'] for m in bus.receive(MANAGER) if m['kind'] == 'zone-evidence']
+        scope = self.assess(reports)
+        affected = scope['stressed']
+        drying_zones = [r['zone'] for r in reports if r['drying_plots']]
+        short_inflow = observed_inflow < scheduled_inflow - 1e-8
+        if affected:
+            message = f"{scope['message']} The reports identify where soil is dry. Its cause is undetermined."
+        else:
+            message = 'No zone meets the farm’s stress criterion.'
+        if drying_zones:
+            message += f" Downward moisture trends reported in {', '.join(drying_zones)}."
+        if short_inflow:
+            message += (f' Tank supply is below schedule: {observed_inflow:,.0f} L received '
+                        f'of {scheduled_inflow:,.0f} L expected this cycle.')
+        return dict(
+            scope=scope['level'], affected_zones=affected, message=message, reports=reports,
+            tank=tank, urgent_demand=sum(r['urgent_demand'] for r in reports),
+            observed_inflow=observed_inflow, scheduled_inflow=scheduled_inflow,
+        )
+
+    def share_outlook(self, bus, cycle, outlook):
+        findings = outlook.get('findings', [])
+        message = outlook['message']
+        if findings:
+            message += ' Findings: ' + '; '.join(finding['label'] for finding in findings) + '.'
+        bus.send(cycle, MANAGER, 'all', 'shared-outlook', outlook, message)
+
+    def review(self, bus, cycle, tank, *, planner=None, inflow=0.0, config=None):
         """Read this cycle's recommendations and zone statuses, decide each one, reply to each zone."""
         inbox = bus.receive(MANAGER)
         recommendations = [m['body'] for m in inbox if m['kind'] == 'recommendation']
         statuses = [m['body'] for m in inbox if m['kind'] == 'zone-status']
-        allocations = self.allocate(recommendations, tank)
-        decisions = [self.decide(r, allocations[r['cell']], tank) for r in recommendations]
+        summary = None
+        if planner is None:
+            allocations = self.allocate(recommendations, tank)
+        else:
+            allocations, summary = planner.plan(recommendations, cycle, tank, inflow, config, self.allocate)
+            bus.send(cycle, MANAGER, 'all', 'irrigation-plan', summary,
+                     f"{summary['status'].capitalize()} plan: {summary['reason']}",
+                     signature=(summary['status'], summary['strategy'], summary['reason']))
+        decisions = [self.decide(r, allocations.get(r['cell'], 0.0), tank) for r in recommendations]
+        if summary is not None:
+            for decision in decisions:
+                if decision['status'] == 'approved':
+                    decision['reason'] = 'Approved in full for the current step of the schedule.'
+                elif decision['status'] == 'adjusted':
+                    decision['reason'] = 'The schedule authorizes a smaller dose this step.'
+                else:
+                    decision['reason'] = 'The schedule authorizes no water for this plot this step.'
         for d in decisions:
             bus.send(cycle, MANAGER, d['zone'], 'decision', d,
                      f"{d['cell']}: {d['status']} {d['allocated']:,.0f} of {d['amount']:,.0f} L. {d['reason']}",
                      topic=d['cell'], signature=(d['status'], d['reason']))   # repeats fold in the feed
-        assessment = dict(self.assess(statuses), shortage=self.explain_shortage(recommendations, allocations, tank))
+        assessment = dict(self.assess(statuses), shortage=self.explain_shortage(
+            recommendations, {d['cell']: d['allocated'] for d in decisions}, tank))
+        if summary is not None:
+            assessment['irrigation_plan'] = summary
         return dict(decisions=decisions, allocations=allocations, assessment=assessment)
 
     def decide(self, rec, allocated, tank):
