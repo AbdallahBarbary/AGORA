@@ -5,8 +5,9 @@ Moisture is % of available water (0 = wilting point, 100 = field capacity). Ever
 AgentConfig is labelled REFERENCE or ASSUMPTION. Water cost is measured as a share of the
 cell's available water, so decisions don't depend on how many litres a point is.
 """
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from forecast import TrendForecaster
+from pricing import forecast_price, level_scarcity
 
 MANAGER = 'Manager'
 OPTIONS = {'wait': 'Wait', 'part': 'Part of the gap', 'full': 'Full gap', 'protect': 'Protective dose'}
@@ -44,6 +45,7 @@ class ZoneAgent:
         self.ac = agent_config or AgentConfig()
         self.forecaster = forecaster or TrendForecaster(self.ac.min_trend_readings)   # any Forecaster
         self.memory = {}         # cell id -> [(reading, irrigation points since previous reading)]
+        self.predictions = {}    # cell id -> estimated level and trend before new observations
         self.pending = {}        # cell id -> approved points not yet seen in a reading
         self.price = 1.0         # water price multiplier from the Manager's latest broadcast
 
@@ -51,10 +53,15 @@ class ZoneAgent:
         """One cycle: read the inbox, assess every cell, send recommendations and a zone status.
         Returns the assessments so the dashboard can show each cell's forecast and scores."""
         self.read_inbox(bus, config)
-        mine = [c for c in cells if c['zone'] == self.name]
-        assessments = [self.assess_cell(c['id'], readings[c['id']], config, cycle=cycle) for c in mine]
+        mine, assessments = self.assess_zone(cycle, cells, readings, config)
         self.publish_recommendations(bus, cycle, mine, assessments, config)
         return assessments
+
+    def assess_zone(self, cycle, cells, readings, config, **context):
+        mine = [cell for cell in cells if cell['zone'] == self.name]
+        assessments = [self.assess_cell(cell['id'], readings[cell['id']], config, cycle=cycle, **context)
+                       for cell in mine]
+        return mine, assessments
 
     def publish_recommendations(self, bus, cycle, mine, assessments, config):
         recommendations = [a for a in assessments if a['option'] != 'wait']
@@ -79,12 +86,19 @@ class ZoneAgent:
     def observe(self, cell, reading, config):
         """Update the reading history and return the current and projected moisture."""
         history = self.memory.setdefault(cell, [])
-        history.append((reading, self.pending.pop(cell, 0.0)))
+        irrigation_since_reading = self.pending.pop(cell, 0.0)
+        if reading is None:
+            level, rate = self.predictions.get(cell, (config.trigger, 0.0))
+            substitute = max(0.0, min(100.0, level + rate + irrigation_since_reading))
+        else:
+            substitute = reading
+        history.append((substitute, irrigation_since_reading))
         del history[:-self.ac.forecast_window]
         readings, irrigation = [r for r, _ in history], [w for _, w in history[1:]]
         horizon = max(1, round(self.ac.forecast_minutes / config.tick_minutes))
         level = self.forecaster.predict(readings, irrigation, 0)
         forecast = self.forecaster.predict(readings, irrigation, horizon)
+        self.predictions[cell] = level, (forecast - level) / horizon
         return dict(cell=cell, zone=self.name, reading=reading, level=level, forecast=forecast,
                     rate=(forecast - level) / horizon, readings=len(history),
                     priority='critical' if min(level, forecast) < config.critical else 'normal')
@@ -150,15 +164,25 @@ class ManagerAgent:
     def __init__(self, agent_config=None):
         self.ac = agent_config or AgentConfig()
 
-    def announce(self, bus, cycle, tank):
+    def announce(self, bus, cycle, tank, *, projection=None):
         """Broadcast the tank level and the water price multiplier zones should weigh this cycle."""
-        scarcity = max(0.0, 1 - tank / self.ac.comfortable_tank)
+        scarcity = level_scarcity(tank, self.ac.comfortable_tank)
         price = 1 + self.ac.scarcity_price * scarcity
-        mood = 'plentiful' if scarcity == 0 else 'scarce' if scarcity > .5 else 'limited'
-        bus.send(cycle, MANAGER, 'all', 'tank-status', dict(tank=tank, scarcity=scarcity, price=price),
-                 f'Tank {tank:,.0f} L. Water is {mood}: price x{price:.2f}.')
+        signal = dict(tank=tank, scarcity=scarcity, price=price, reason='current-level')
+        if projection is not None:
+            price, reason = forecast_price(tank, projection, self.ac.comfortable_tank, self.ac.scarcity_price)
+            signal.update(price=price, reason=reason, projection=asdict(projection))
+        descriptions = {
+            'current-level': 'Price uses the current tank level.',
+            'shortfall': 'The next 24 hours are projected to have unmet demand.',
+            'overflow': 'Overflow is projected with no sustained drop in reserves.',
+            'projected-reserve': 'Price takes the lowest projected tank balance into account.',
+        }
+        bus.send(cycle, MANAGER, 'all', 'tank-status', signal,
+                 f"Tank {tank:,.0f} L. Water price ×{price:.2f}. {descriptions[signal['reason']]}")
+        return signal
 
-    def collect_outlook(self, bus, tank, observed_inflow, scheduled_inflow):
+    def collect_outlook(self, bus, tank, observed_inflow, scheduled_inflow, *, deliverable):
         """Combine the current zone reports before receiving final proposals."""
         reports = [m['body'] for m in bus.receive(MANAGER) if m['kind'] == 'zone-evidence']
         scope = self.assess(reports)
@@ -176,7 +200,8 @@ class ManagerAgent:
                         f'of {scheduled_inflow:,.0f} L expected this cycle.')
         return dict(
             scope=scope['level'], affected_zones=affected, message=message, reports=reports,
-            tank=tank, urgent_demand=sum(r['urgent_demand'] for r in reports),
+            tank=tank, deliverable=deliverable, urgent_demand=sum(r['urgent_demand'] for r in reports),
+            urgent_deliverable=sum(r['urgent_deliverable'] for r in reports),
             observed_inflow=observed_inflow, scheduled_inflow=scheduled_inflow,
         )
 
@@ -194,7 +219,7 @@ class ManagerAgent:
         statuses = [m['body'] for m in inbox if m['kind'] == 'zone-status']
         summary = None
         if planner is None:
-            allocations = self.allocate(recommendations, tank)
+            allocations = self.allocate(recommendations, tank, config)
         else:
             allocations, summary = planner.plan(recommendations, cycle, tank, inflow, config, self.allocate)
             bus.send(cycle, MANAGER, 'all', 'irrigation-plan', summary,
@@ -209,12 +234,21 @@ class ManagerAgent:
                     decision['reason'] = 'The schedule authorizes a smaller dose this step.'
                 else:
                     decision['reason'] = 'The schedule authorizes no water for this plot this step.'
+        if config is not None:
+            pump_limited = tank > config.pump_budget and sum(allocations.values()) >= config.pump_budget - 1e-8
+            for decision in decisions:
+                if decision['status'] != 'approved':
+                    decision['pending'] = max(0.0, decision['amount'] - decision['allocated'])
+                    if decision['allocated'] >= config.plot_budget - 1e-8:
+                        decision['reason'] = 'This plot reached its delivery limit for the cycle.'
+                    elif pump_limited:
+                        decision['reason'] = 'The shared pump reached its delivery limit for the cycle.'
         for d in decisions:
             bus.send(cycle, MANAGER, d['zone'], 'decision', d,
                      f"{d['cell']}: {d['status']} {d['allocated']:,.0f} of {d['amount']:,.0f} L. {d['reason']}",
                      topic=d['cell'], signature=(d['status'], d['reason']))   # repeats fold in the feed
         assessment = dict(self.assess(statuses), shortage=self.explain_shortage(
-            recommendations, {d['cell']: d['allocated'] for d in decisions}, tank))
+            recommendations, {d['cell']: d['allocated'] for d in decisions}, tank, config))
         if summary is not None:
             assessment['irrigation_plan'] = summary
         return dict(decisions=decisions, allocations=allocations, assessment=assessment)
@@ -246,22 +280,25 @@ class ManagerAgent:
             level='normal'; message='Normal: no zones stressed.'
         return dict(level=level, stressed=stressed, message=message)
 
-    def allocate(self, requests, tank):
+    def allocate(self, requests, tank, config=None):
         allocations = {r['cell']: 0.0 for r in requests}
-        remaining = tank
+        remaining = min(tank, config.pump_budget) if config else tank
+        plot_limit = config.plot_budget if config else float('inf')
         for priority in ('critical', 'normal'):
             group = [r for r in requests if r['priority']==priority]
-            total = sum(r['amount'] for r in group)
+            total = sum(min(plot_limit, r['amount']) for r in group)
             ratio = min(1, remaining/total) if total else 0
-            for r in group: allocations[r['cell']] = r['amount']*ratio
+            for r in group: allocations[r['cell']] = min(plot_limit, r['amount'])*ratio
             remaining = max(0, remaining-total*ratio)
         return allocations
 
-    def explain_shortage(self, requests, allocations, available):
+    def explain_shortage(self, requests, allocations, available, config=None):
         """Explain a cycle's allocation when the tank can't cover every request; None if it can.
         Reads the finished allocation only; it never changes who gets water."""
         requested = sum(r['amount'] for r in requests)
-        if requested <= available + 1e-8:
+        deliverable = min(available, config.pump_budget) if config else available
+        plot_limited = config is not None and any(r['amount'] > config.plot_budget + 1e-8 for r in requests)
+        if requested <= deliverable + 1e-8 and not plot_limited:
             return None
         zones = lambda rs: list(dict.fromkeys(r['zone'] for r in rs))  # unique, in agent order
         critical = [r for r in requests if r['priority']=='critical']
@@ -272,10 +309,11 @@ class ManagerAgent:
         prioritised = zones(critical)
         reduced = zones(r for r in normal if 1e-8 < got(r) < r['amount']-1e-8)    # got some water
         delayed = zones(r for r in normal if got(r) <= 1e-8)                      # got none this cycle
-        parts = [f'Water short: {requested:,.0f} L requested, {available:,.0f} L available.']
+        parts = [f'{requested:,.0f} L requested, {available:,.0f} L in the tank, up to {deliverable:,.0f} L deliverable this cycle.']
+        if plot_limited: parts.append(f'Per-plot delivery is limited to {config.plot_budget:,.0f} L this cycle.')
         if prioritised: parts.append(f'Prioritised for critical cells: {", ".join(prioritised)}.')
         if coverage < 1-1e-8: parts.append(f'Critical requests only {coverage:.0%} covered.')
         if reduced: parts.append(f'Normal requests reduced: {", ".join(reduced)}.')
         if delayed: parts.append(f'Normal requests delayed: {", ".join(delayed)}.')
-        return dict(requested=requested, available=available, critical_coverage=coverage,
+        return dict(requested=requested, available=available, deliverable=deliverable, critical_coverage=coverage,
                     prioritised=prioritised, reduced=reduced, delayed=delayed, message=' '.join(parts))

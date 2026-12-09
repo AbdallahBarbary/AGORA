@@ -22,7 +22,8 @@ class EngineTests(unittest.TestCase):
         f=Farm('one-zone'); f.step()
         self.assertEqual({r['zone'] for r in f.last},{'North'})                  # only the dry zone asks
         self.assertTrue(all(r['priority']=='critical' for r in f.last))         # cycle 1: only critical cells act
-        self.assertAlmostEqual(f.used,min(f.capacity,sum(r['amount'] for r in f.last)))   # never over the (full) tank
+        self.assertAlmostEqual(f.used,min(f.config.pump_budget,sum(min(f.config.plot_budget,r['amount']) for r in f.last)))
+        self.assertGreater(f.tank,0)   # delivery is constrained even when water remains
     def test_shortage_priority_and_proportion(self):
         rs=[dict(cell='a',priority='critical',amount=30),dict(cell='b',priority='critical',amount=60),dict(cell='c',priority='normal',amount=20)]
         a=ManagerAgent().allocate(rs,45)
@@ -39,15 +40,19 @@ class EngineTests(unittest.TestCase):
                 before=f.tank; old={c['id']:c['moisture'] for c in f.cells}; f.step()
                 used=sum(r['allocated'] for r in f.last)
                 self.assertLessEqual(used,before+f.supply_per_cycle+1e-8)   # the cycle's supply arrives before the Manager plans
+                self.assertLessEqual(used,f.config.pump_budget+1e-8)
                 self.assertAlmostEqual(f.initial_water+f.added+f.supplied,f.tank+f.used)   # water in = water held + water used
                 self.assertLessEqual(f.tank,f.capacity+1e-6)
                 for r in f.last:
                     self.assertGreaterEqual(r['allocated'],0)
                     self.assertLessEqual(r['allocated'],r['amount']+1e-8)
+                    self.assertLessEqual(r['allocated'],f.config.plot_budget+1e-8)
                 for c in f.cells:
                     allocation=next((r['allocated'] for r in f.last if r['cell']==c['id']),0)
                     w=f.conditions
-                    expected=max(0,min(100,min(100,old[c['id']]+allocation/f.config.litres_per_point)+w['rain']-f.drying_rate(c)*w['drying_factor']))
+                    wet=min(100,min(100,old[c['id']]+allocation/f.config.litres_per_point)+w['rain'])
+                    stress=f.env.soil_evaporation_share+(1-f.env.soil_evaporation_share)*min(1,wet/f.config.trigger)
+                    expected=max(0,wet-f.drying_rate(c)*w['potential_factor']*stress)
                     self.assertAlmostEqual(c['moisture'],expected)
                     self.assertTrue(0<=c['moisture']<=100)
     def test_assessment_local_one_zone(self):
@@ -83,7 +88,7 @@ class EngineTests(unittest.TestCase):
         x=explain(45)   # half of the critical needs, nothing for normal
         self.assertEqual((x['prioritised'],x['reduced'],x['delayed']),(['North','East'],[],['West','South']))
         self.assertAlmostEqual(x['critical_coverage'],.5)
-        self.assertEqual(x['message'],'Water short: 130 L requested, 45 L available. Prioritised for critical cells: North, East. '
+        self.assertEqual(x['message'],'130 L requested, 45 L in the tank, up to 45 L deliverable this cycle. Prioritised for critical cells: North, East. '
                          'Critical requests only 50% covered. Normal requests delayed: West, South.')
         x=explain(100)  # critical covered, 10 L shared by the normal requests
         self.assertEqual((x['reduced'],x['delayed'],x['critical_coverage']),(['West','South'],[],1.0))
@@ -95,8 +100,10 @@ class EngineTests(unittest.TestCase):
         crit={r['zone'] for r in f.last if r['priority']=='critical'}
         waiting={r['zone'] for r in f.last if r['priority']=='normal' and r['status']=='rejected'}
         self.assertEqual(set(x['prioritised']),crit); self.assertEqual(set(x['delayed']),waiting)
-        self.assertAlmostEqual(x['available'],f.capacity); self.assertAlmostEqual(f.used,f.capacity)  # whole tank, never more
-        self.assertTrue(x['message'].startswith('Water short:'))
+        self.assertAlmostEqual(x['available'],f.capacity)
+        self.assertAlmostEqual(x['deliverable'],f.config.pump_budget)
+        self.assertLessEqual(f.used,f.config.pump_budget+1e-8)
+        self.assertIn('Per-plot delivery is limited',x['message'])
         f=Farm('healthy'); f.step(); self.assertIsNone(f.state()['assessment']['shortage'])
     def test_shortage_reported_exactly_when_requests_cut(self):
         for scenario in SCENARIOS:
@@ -232,7 +239,8 @@ class EngineTests(unittest.TestCase):
         s=f.state(); self.assertTrue(s['messages']); self.assertNotIn('body',s['messages'][0])
         self.assertTrue(all(c['plan'] for c in s['cells']))
     def test_temperature_cycle(self):
-        w=Farm().weather; temps=[w.temperature(t) for t in range(48)]; peak=w.env.peak_hour
+        w=Farm(env=replace(EnvironmentConfig(),seasonal_swing_c=0)).weather
+        temps=[w.temperature(t) for t in range(48)]; peak=w.env.peak_hour
         self.assertEqual(temps.index(max(temps)),round(peak*2))           # 15:30, nearest cycle to 15:42
         self.assertEqual(temps.index(min(temps)),round((peak-12)%24*2))   # 03:30
         self.assertAlmostEqual(max(temps)-min(temps),2*w.env.temp_amplitude,delta=.1)
@@ -291,10 +299,14 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(MOISTURE['healthy'],(55,100)); self.assertNotIn('empty',SCENARIOS)
         self.assertAlmostEqual(cfg.sensor_noise,.015/.16*100)             # calibrated TEROS 10 accuracy over loam's AW
         f=Farm(); f.step()
-        self.assertTrue(any(f.readings[c['id']]>100 for c in f.cells))    # readings aren't clipped
+        self.assertTrue(any(r is not None and r > 100 for r in f.readings.values()))    # readings aren't clipped
     def test_litres_per_point_follows_the_cell(self):
-        cfg=Config()   # 1 mm of water over 1 m2 is 1 L; 100 points = all of a cell's available water
-        self.assertAlmostEqual(cfg.litres_per_point,cfg.cell_area_m2*cfg.root_depth_m*cfg.available_water_mm_per_m/100)
+        original = Config()
+        resized = replace(original, cell_area_m2=original.cell_area_m2 * 2)
+        self.assertAlmostEqual(original.litres_per_point, 112)
+        self.assertAlmostEqual(resized.litres_per_point, original.litres_per_point * 2)
+        self.assertAlmostEqual(Farm(config=resized).state()['config']['litres_per_point'],
+                               resized.litres_per_point)
     @unittest.skipUnless(calibrate.FILES,'USCRN data not downloaded (see data/README.md)')
     def test_fitted_values_match_the_data(self):
         table,_=calibrate.compare()
@@ -338,10 +350,11 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(AgentConfig().comfortable_tank,cfg.tank_capacity_litres)       # a full tank is plentiful
         self.assertLess(cfg.tank_capacity_litres,cfg.supply_litres_per_day*1.5)        # a buffer, not a reservoir
     def test_normal_day_balances_and_heatwave_does_not(self):
-        f=Farm('healthy',env=replace(EnvironmentConfig(),rain_chance=0)); f.advance(48)
+        env=replace(EnvironmentConfig(),rain_chance=0,seasonal_swing_c=0)
+        f=Farm('healthy',env=env); f.advance(48)
         e0=f.evaporated; f.advance(48); day=f.evaporated-e0
         self.assertAlmostEqual(day,f.config.supply_litres_per_day,delta=.05*day)           # a normal day: use ~ supply
-        h=Farm('healthy',env=replace(EnvironmentConfig(),rain_chance=0)); h.advance(48); h.trigger('heatwave')
+        h=Farm('healthy',env=env); h.advance(48); h.trigger('heatwave')
         e0=h.evaporated; h.advance(48); hot=h.evaporated-e0
         self.assertGreater(hot,1.1*h.config.supply_litres_per_day)                       # a heatwave day needs more
     def test_inflow_capacity_and_pump_failure(self):
@@ -353,14 +366,15 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(f.tank,0); f.inflow(); self.assertAlmostEqual(f.tank,per)              # supply resumes after a day
     def test_scenario_characters(self):
         h=Farm('healthy'); h.advance(96)
-        self.assertTrue(all(r['status']=='approved' for r in h.logs))                          # supply meets need
+        self.assertTrue(any(r['status']=='adjusted' for r in h.logs))   # ripe requests are met in smaller doses
+        self.assertFalse(any(c['moisture'] < h.config.critical for c in h.cells))
         o=Farm('one-zone'); o.step(); self.assertEqual((o.assessment['level'],o.assessment['stressed']),('local',['North']))
         self.assertTrue(all(r['allocated']>0 for r in o.last if r['priority']=='critical'))    # critical plots still served
         w=Farm('heatwave'); w.advance(48); w.step(); kinds={e['kind']:e['until'] for e in w.events}
         self.assertEqual(kinds,{'heatwave':48+192,'drought':48+192})                           # hot and dry from day 2
-        w.advance(5*48); self.assertTrue(any(r['status']!='approved' for r in w.logs))         # a real shortage...
-        w.advance(2*48)                                                                         # ...that recovers
-        self.assertTrue(all(r['status']=='approved' for r in w.logs if 7*48 < r['tick'] <= 9*48))
+        w.advance(5*48); self.assertTrue(any(r['status']!='approved' for r in w.logs))
+        self.assertEqual(w.weather.heatwave_left, 0)
+        self.assertEqual(w.weather.drought_left, 0)
         s=Farm('shortage'); s.advance(3*48)
         self.assertTrue(any(r['status']=='adjusted' for r in s.logs))                          # the Manager rations
         self.assertFalse(any(c['moisture']<s.config.critical for c in s.cells))                # without collapse

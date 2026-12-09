@@ -1,4 +1,5 @@
 """Small SQLite archive for saved AGORA simulation runs."""
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -20,10 +21,11 @@ class RunStore:
                 state_json TEXT NOT NULL
             )''')
 
+    @contextmanager
     def _connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        return db
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
 
     @staticmethod
     def _summary(state):
@@ -42,6 +44,9 @@ class RunStore:
         return {
             'scenario_name': state.get('scenarios', {}).get(state.get('scenario'), state.get('scenario', 'Unknown')),
             'policy': state.get('policy', 'baseline'),
+            'seed': state.get('seed'),
+            'simulation_model': state.get('simulation_model'),
+            'pricing': state.get('pricing', 'current'),
             'simulated_hours': int(state.get('tick', 0)) * tick_minutes / 60,
             'average_moisture': average,
             'critical_plots': critical,
@@ -52,6 +57,7 @@ class RunStore:
             'supplied': float(state.get('supplied', 0)),
             'evaporated': float(state.get('evaporated', 0)),
             'spilled': float(state.get('spilled', 0)),
+            'yield_index': state.get('yield_index'),
             'latest_decisions': decisions,
             'zone_averages': zone_avgs,
         }

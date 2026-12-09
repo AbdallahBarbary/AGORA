@@ -24,7 +24,8 @@ from engine import Config
 from environment import EnvironmentConfig
 
 DATA = Path(__file__).parent / 'data' / 'uscrn'
-FILES = sorted(DATA.glob('CRNH0203-*-AZ_Tucson_11_W.txt'))
+FILES = [path for year in (2024, 2025)
+         if (path := DATA / f'CRNH0203-{year}-AZ_Tucson_11_W.txt').is_file()]
 MISSING = {'-9999.0', '-99.000'}
 COL = dict(lst_date=3, lst_time=4, t=9, p=12, sm5=28, sm10=29)   # 0-based, from HEADERS.txt
 
@@ -35,13 +36,14 @@ def load(files=FILES):
         raise FileNotFoundError(f'No USCRN files in {DATA}; see data/README.md for how to download them.')
     rows = []
     for path in files:
-        for line in open(path, encoding='ascii'):
-            f = line.split()
-            if len(f) != 38:
-                continue
-            val = lambda i: None if f[i] in MISSING else float(f[i])
-            rows.append(dict(date=f[COL['lst_date']], hour=int(f[COL['lst_time']][:2]),
-                             t=val(COL['t']), p=val(COL['p']), sm5=val(COL['sm5']), sm10=val(COL['sm10'])))
+        with path.open(encoding='ascii') as source:
+            for line in source:
+                f = line.split()
+                if len(f) != 38:
+                    continue
+                val = lambda i: None if f[i] in MISSING else float(f[i])
+                rows.append(dict(date=f[COL['lst_date']], hour=int(f[COL['lst_time']][:2]),
+                                 t=val(COL['t']), p=val(COL['p']), sm5=val(COL['sm5']), sm10=val(COL['sm10'])))
     return rows
 
 

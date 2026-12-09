@@ -4,13 +4,17 @@ from dataclasses import dataclass, asdict
 import random
 from environment import EnvironmentConfig, Weather, smooth_field, drying_scales
 from agents import AgentConfig, ZoneAgent, ManagerAgent, MANAGER
+from assessment import cycle_report
+from crop import relative_yield, root_zone_step
 from bdi import BDIZoneAgent
 from diagnostics import ContractNet, diagnose
 from messaging import MessageBus
 from planning import IrrigationPlanner
+from pricing import project_tank
 
 ZONES = ('North', 'East', 'West', 'South')
 POLICIES = {'baseline': ZoneAgent, 'bdi': BDIZoneAgent, 'planning': BDIZoneAgent}
+PRICING_MODES = ('current', 'forecast')
 EVENTS = ('heatwave', 'drought', 'pump', 'water')
 # Scenarios: ASSUMPTIONS (scenario settings). `supply` scales the daily water quota, `tank` is the
 # starting fill as a share of capacity, `moisture` the starting range (% of available water) and
@@ -45,8 +49,6 @@ class Config:
     root_depth_m: float = .7        # REFERENCE: FAO-56 Table 22, tomato root depth (0.7-1.5 m; shallow end)
     available_water_mm_per_m: float = 160   # REFERENCE: UMN Extension, available water of loam. A stand-in
                                             # for FAO-56 Table 19 that still needs verifying
-    litres_per_point: float = 112   # REFERENCE (derived): 100 m2 x 0.7 m x 160 mm/m = 11,200 L of
-                                    # available water = 100 points, so 1 point = 1% of AW (checked by a test)
     sensor_noise: float = 9.375     # ASSUMPTION: METER TEROS 10 accuracy with soil-specific calibration,
                                     # +-0.015 m3/m3 (midpoint of METER's +-0.01-0.02 range; source: METER
                                     # TEROS 10 tech specs, metergroup.com/products/teros-10/teros-10-tech-specs/)
@@ -58,18 +60,64 @@ class Config:
     # A heatwave (+10 C, about 20% faster drying) raises use to about 37,000 L a day, above the quota.
     supply_litres_per_day: float = 31_000
     tank_capacity_litres: float = 30_000    # ASSUMPTION: about one day's quota, a buffer for bursts of refills
+    delivery_litres_per_hour: float = 4_000   # ASSUMPTION: shared irrigation pump, separate from tank inflow
+    emitter_mm_per_hour: float = 3.0          # ASSUMPTION: maximum application depth on one plot
+    sensor_bias_share: float = .35           # fixed bias up to this share of the reading-noise magnitude
+    soil_dropout_rate: float = .002          # chance a working sensor starts an outage per 30 minutes
+    soil_dropout_minutes: int = 90
+
+    @property
+    def litres_per_point(self):
+        return self.cell_area_m2 * self.root_depth_m * self.available_water_mm_per_m / 100
+
+    @property
+    def pump_budget(self):
+        return self.delivery_litres_per_hour * self.tick_minutes / 60
+
+    @property
+    def plot_budget(self):
+        return self.emitter_mm_per_hour * self.cell_area_m2 * self.tick_minutes / 60
 
 class SimulatedSensor:
+    def __init__(self, seed):
+        self.rng = random.Random(f'{seed}-sensor-faults')
+        self.bias = {}
+        self.offline = {}
+
     def read(self, cells, rng, config):
-        """One noisy reading per cell. Not clipped to 0-100: real sensors can read past the
-        wilting point or field capacity, and clipping would bias the agents' averages."""
-        return {c['id']: c['moisture'] + rng.uniform(-config.sensor_noise, config.sensor_noise) for c in cells}
+        """Bias persists across cycles. An offline probe returns no reading."""
+        bounds = config.sensor_noise * config.sensor_bias_share
+        outage_cycles = max(1, round(config.soil_dropout_minutes / config.tick_minutes))
+        onset = 1 - (1 - config.soil_dropout_rate) ** (config.tick_minutes / 30)
+        readings = {}
+        for cell in cells:
+            name = cell['id']
+            if name not in self.bias:
+                self.bias[name] = self.rng.uniform(-bounds, bounds)
+            left = self.offline.get(name, 0)
+            if not left and self.rng.random() < onset:
+                left = outage_cycles
+            if left:
+                self.offline[name] = left - 1
+            noise = rng.uniform(-config.sensor_noise, config.sensor_noise)
+            readings[name] = None if left else cell['moisture'] + self.bias[name] + noise
+        return readings
 
 class SimulatedIrrigation:
-    def apply(self, cells, allocations, config):
+    def apply(self, cells, allocations, config, *, tank=None):
+        if allocations.keys() - {cell['id'] for cell in cells}:
+            raise ValueError('Irrigation schedule contains an unknown plot')
+        limit = config.pump_budget if tank is None else min(config.pump_budget, tank)
+        used = sum(allocations.values())
+        if used > limit + 1e-8 or any(
+                not 0 <= dose <= config.plot_budget + 1e-8 for dose in allocations.values()):
+            raise ValueError('Irrigation schedule exceeds delivery capacity')
+        drainage = 0.0
         for cell in cells:
-            cell['moisture'] = min(100, cell['moisture']+allocations.get(cell['id'],0)/config.litres_per_point)
-        return sum(allocations.values())
+            water = cell['moisture'] + allocations.get(cell['id'], 0) / config.litres_per_point
+            drainage += max(0.0, water - 100) * config.litres_per_point
+            cell['moisture'] = min(100, water)
+        return used, drainage
 
 
 class SimulatedAirSensor:
@@ -90,12 +138,17 @@ class SimulatedAirSensor:
 
 
 class Farm:
-    def __init__(self, scenario='healthy', seed=42, config=None, env=None, agent_config=None, *, policy='baseline'):
+    def __init__(self, scenario='healthy', seed=42, config=None, env=None, agent_config=None, *,
+                 policy='baseline', pricing=None):
         if scenario not in SCENARIOS: raise ValueError('Unknown scenario')
         if policy not in POLICIES: raise ValueError('Unknown agent policy')
+        if pricing is not None and pricing not in PRICING_MODES: raise ValueError('Unknown pricing mode')
         self.policy = policy
+        self.pricing = (pricing or 'current') if policy == 'planning' else 'current'
+        self.water_price = None
         self.planner = IrrigationPlanner() if policy == 'planning' else None
-        self.diagnostics = ContractNet() if self.planner is not None else None
+        self.diagnostics = ContractNet() if policy != 'baseline' else None
+        self.seed = seed
         self.config=config or Config(); self.rng=random.Random(seed)
         self.env=env or EnvironmentConfig(); self.weather=Weather(self.env,self.config.tick_minutes,seed); self.conditions=None
         self.scenario=scenario; self.plan=SCENARIO[scenario]; self.tick=0; self.used=0; self.logs=[]; self.last=[]; self.assessment=None
@@ -105,11 +158,16 @@ class Farm:
         self.initial_water=self.tank; self.added=0; self.manual=0; self.events=[]
         self.supplied=0.0; self.spilled=0.0; self.pump_off_left=0   # litres in from the supply, litres that overflowed
         self.evaporated=0.0; self.rain_kept=0.0   # litres, whole farm, since the start (soil water balance)
+        self.irrigation_drainage = 0.0
         self.zone_history=[]   # [tick, average moisture per zone in ZONES order], for the dashboard chart
-        self.sensor=SimulatedSensor(); self.actuator=SimulatedIrrigation()
+        self.sensor=SimulatedSensor(seed); self.actuator=SimulatedIrrigation()
+        self.crop_water = {}
         self.air_sensor = SimulatedAirSensor(seed)
         self.agent_config=agent_config or AgentConfig()
-        self.agents=[POLICIES[policy](z,self.agent_config) for z in ZONES]; self.manager=ManagerAgent(self.agent_config)
+        zone_agent = POLICIES[policy]
+        agent_options = {} if policy == 'baseline' else {'environment': self.env}
+        self.agents = [zone_agent(zone, self.agent_config, **agent_options) for zone in ZONES]
+        self.manager = ManagerAgent(self.agent_config)
         self.bus=MessageBus(); self.assessments={}
         for name in (MANAGER,*ZONES): self.bus.register(name)
         self.cells=[]; counts={z:0 for z in ZONES}
@@ -122,10 +180,11 @@ class Farm:
                 low,high=zone_moisture.get(zone, self.plan['moisture'])
                 moisture=low+field[row][col]*(high-low)
                 self.cells.append(dict(id=f'{zone[0]}-{counts[zone]:02}',zone=zone,row=row,col=col,moisture=moisture,drying_scale=scales[row][col],history=[moisture]))
+                self.crop_water[self.cells[-1]['id']] = [0.0, 0.0]
         self.readings=self.sensor.read(self.cells,self.rng,self.config)
         self.record_zones()
 
-    def step(self):
+    def step(self, *, snapshot=True):
         for at,kind,ticks in self.plan.get('events',()):    # the scenario's scheduled events
             if self.tick==at: self.trigger(kind,ticks=ticks)
         observed_inflow = self.inflow()             # the supply arrives before the Manager plans
@@ -133,15 +192,18 @@ class Farm:
         self.readings=self.sensor.read(self.cells,self.rng,self.config)
         cycle=self.tick+1
         # Agents talk only through the bus: Manager broadcasts the tank, zones recommend, Manager decides and replies.
-        self.manager.announce(self.bus,cycle,self.tank)
+        projection = self.project_water(conditions, observed_inflow) if self.pricing == 'forecast' else None
+        self.water_price = self.manager.announce(self.bus, cycle, self.tank, projection=projection)
         if self.policy != 'baseline':
             temperature = self.weather.typical_temperature(self.tick)
             humidity = self.weather.typical_humidity(self.tick)
             drafts = [agent.report_evidence(self.bus, cycle, self.cells, self.readings, self.config,
-                                            air=self.air_sensor.read(conditions, temperature, humidity))
+                                            air=dict(self.air_sensor.read(conditions, temperature, humidity),
+                                                     demand_factor=conditions['solar_factor'] * conditions['crop_factor']))
                       for agent in self.agents]
             outlook = self.manager.collect_outlook(
-                self.bus, self.tank, observed_inflow, self.supply_per_cycle)
+                self.bus, self.tank, observed_inflow, self.supply_per_cycle,
+                deliverable=min(self.tank, self.config.pump_budget))
             if self.diagnostics is not None:
                 self.investigate(cycle, drafts, outlook)
                 outlook['findings'] = diagnose(outlook)
@@ -158,19 +220,49 @@ class Farm:
         self.assessment=review['assessment']   # farm report: problem scope plus shortage reasoning
         if outlook is not None:
             self.assessment['shared_outlook'] = outlook
-        used=self.actuator.apply(self.cells,review['allocations'],self.config)   # only approved water is applied
+        before = {cell['id']: cell['moisture'] for cell in self.cells}
+        tank_available = self.tank
+        used, drainage = self.actuator.apply(self.cells, review['allocations'], self.config, tank=self.tank)
+        self.irrigation_drainage += drainage
         self.tank=max(0,self.tank-used); self.used+=used; self.tick=cycle
         self.last=[dict(d,tick=cycle) for d in review['decisions']]
         lpp=self.config.litres_per_point
-        for c in self.cells:  # weather acts after irrigation: rain adds, evaporation removes
-            old=c['moisture']; dry=self.drying_rate(c)*conditions['drying_factor']
-            c['moisture']=max(0,min(100,old+conditions['rain']-dry))
-            evaporated=dry-max(0,dry-old-conditions['rain'])        # can't evaporate water the cell doesn't have
-            self.evaporated+=evaporated*lpp
-            self.rain_kept+=(c['moisture']-old+evaporated)*lpp      # rain that stayed; any excess drains away
+        for c in self.cells:
+            potential = self.drying_rate(c) * conditions['potential_factor']
+            c['moisture'], retained, actual = root_zone_step(
+                c['moisture'], conditions['rain'], potential, self.config.trigger, self.env.soil_evaporation_share)
+            self.evaporated += actual * lpp
+            self.rain_kept += retained * lpp
+            water = self.crop_water[c['id']]
+            water[0] += actual * lpp
+            water[1] += potential * lpp
             c['history'].append(c['moisture']); c['history']=c['history'][-60:]
+        self.assessment['cycle_report'] = cycle_report(
+            self.cells, before, self.assessments, self.last, self.config,
+            tank_available=tank_available, tank_remaining=self.tank, irrigation_drainage=drainage,
+        )
         self.logs=(self.last+self.logs)[:500]; self.conditions=conditions; self.record_zones()
-        return self.state()
+        if snapshot:
+            return self.state()
+
+    def project_water(self, conditions, observed_inflow):
+        """Estimate day-ahead demand without using future simulated events or sensor readings."""
+        slots = max(1, round(24 * 60 / self.config.tick_minutes))
+        heat = conditions['temperature'] - self.weather.typical_temperature(self.tick)
+        rain_factor = self.env.rain_drying_factor if conditions['rain'] else 1.0
+        reference = self.weather.drying_factor(conditions['temperature']) * rain_factor
+        weather_factor = conditions['drying_factor'] / reference if reference > 0 else 1.0
+        base = len(self.cells) * self.config.litres_per_point * self.env.base_drying_rate
+        scheduled = [sum(doses.values()) for doses in self.planner.pending]
+        demands = []
+        for offset in range(slots):
+            temperature = self.weather.typical_temperature(self.tick + offset) + heat
+            replacement = (base * weather_factor * self.weather.drying_factor(temperature) *
+                           self.weather.solar_factor(self.tick + offset) * self.weather.crop_factor(self.tick + offset))
+            planned = scheduled[offset] if offset < len(scheduled) else 0.0
+            # Both estimates account for soil water use, so don't add them together.
+            demands.append(max(replacement, planned))
+        return project_tank(self.tank, self.capacity, observed_inflow, demands)
 
     def investigate(self, cycle, drafts, outlook):
         """Run the diagnostic message round before broadcasting the farm outlook."""
@@ -246,14 +338,21 @@ class Farm:
         calling step() that many times."""
         if isinstance(cycles,bool) or not isinstance(cycles,int) or not 1<=cycles<=MAX_ADVANCE:
             raise ValueError(f'Cycles must be a whole number from 1 to {MAX_ADVANCE}')
-        for _ in range(cycles): self.step()
+        for _ in range(cycles): self.step(snapshot=False)
         return self.state()
 
     def state(self):
-        return dict(tick=self.tick,scenario=self.scenario,scenarios=SCENARIO_NAMES,policy=self.policy,tank=self.tank,used=self.used,added=self.added,manual=self.manual,events=self.events,
+        yields = [relative_yield(actual, potential, self.env.yield_response)
+                  for actual, potential in self.crop_water.values() if potential > 0]
+        return dict(tick=self.tick,scenario=self.scenario,scenarios=SCENARIO_NAMES,policy=self.policy,
+            pricing=self.pricing,water_price=self.water_price,tank=self.tank,used=self.used,added=self.added,manual=self.manual,events=self.events,
             capacity=self.capacity,supply_per_day=self.supply_per_cycle*(24*60)/self.config.tick_minutes,supplied=self.supplied,spilled=self.spilled,pump_off_left=self.pump_off_left,
-            evaporated=self.evaporated,rain_kept=self.rain_kept,zone_names=ZONES,zone_history=self.zone_history,
-            config=asdict(self.config),agent_config=asdict(self.agent_config),
+            evaporated=self.evaporated,rain_kept=self.rain_kept,irrigation_drainage=self.irrigation_drainage,
+            yield_index=sum(yields) / len(yields) if yields else None,
+            zone_names=ZONES,zone_history=self.zone_history,
+            seed=self.seed, simulation_model='flow-limited',
+            config=dict(asdict(self.config), litres_per_point=self.config.litres_per_point),
+            agent_config=asdict(self.agent_config),
             cells=[dict(c,reading=self.readings[c['id']],plan=self.assessments.get(c['id'])) for c in self.cells],
             messages=[{k:m[k] for k in ('id','first_cycle','cycle','repeats','sender','recipient','kind','text')} for m in self.bus.feed[:150]],
             environment=asdict(self.env),weather=self.weather.now(self.tick),last_conditions=self.conditions,

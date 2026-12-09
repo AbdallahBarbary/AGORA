@@ -4,6 +4,10 @@ HORIZON_MINUTES = 240
 EPSILON = 1e-8
 
 
+def projected_moisture(level, dose, rate, litres_per_point):
+    return max(0.0, min(100.0, level + dose / litres_per_point + rate))
+
+
 class IrrigationPlanner:
     def __init__(self):
         self.pending = []
@@ -22,7 +26,7 @@ class IrrigationPlanner:
         if self.expected_inflow is not None:
             reason = 'Updated using the latest plot forecasts and available water.'
             status = 'updated'
-            if self.feasible(previous, plots, tank, inflow, config.tank_capacity_litres):
+            if self.feasible(previous, plots, tank, inflow, config):
                 candidates.insert(0, ('Continue previous schedule', previous))
             else:
                 status = 'repaired'
@@ -71,26 +75,26 @@ class IrrigationPlanner:
                     else:
                         amount /= slots - offset
                 wanted.append(dict(request, priority=priority, amount=amount))
-            doses = {cell: litres for cell, litres in allocate(wanted, available).items() if litres > EPSILON}
+            doses = {cell: litres for cell, litres in allocate(wanted, available, config).items() if litres > EPSILON}
             tank = max(0.0, available - sum(doses.values()))
             for request in pending:
                 cell = request['cell']
                 dose = doses.get(cell, 0.0)
                 request['amount'] = max(0.0, request['amount'] - dose)
-                levels[cell] = max(0.0, min(100.0, levels[cell] + dose / config.litres_per_point + request['rate']))
+                levels[cell] = projected_moisture(levels[cell], dose, request['rate'], config.litres_per_point)
             schedule.append(doses)
         return schedule
 
     @staticmethod
-    def feasible(schedule, plots, tank, inflow, capacity):
+    def feasible(schedule, plots, tank, inflow, config):
         remaining = {cell: request['amount'] for cell, request in plots.items()}
         for offset, doses in enumerate(schedule):
             if offset:
-                tank = min(capacity, tank + inflow)
-            if sum(doses.values()) > tank + EPSILON:
+                tank = min(config.tank_capacity_litres, tank + inflow)
+            if sum(doses.values()) > min(tank, config.pump_budget) + EPSILON:
                 return False
             for cell, litres in doses.items():
-                if cell not in remaining or litres > remaining[cell] + EPSILON:
+                if cell not in remaining or litres > min(remaining[cell], config.plot_budget) + EPSILON:
                     return False
                 remaining[cell] -= litres
             tank -= sum(doses.values())
@@ -104,8 +108,8 @@ class IrrigationPlanner:
         for doses in schedule:
             water += sum(doses.values())
             for cell, request in plots.items():
-                level = moisture[cell] + doses.get(cell, 0.0) / config.litres_per_point + request['rate']
-                moisture[cell] = max(0.0, min(100.0, level))
+                moisture[cell] = projected_moisture(moisture[cell], doses.get(cell, 0.0),
+                                                    request['rate'], config.litres_per_point)
                 critical += max(0.0, config.critical - moisture[cell]) ** 2
                 dry += max(0.0, config.trigger - moisture[cell]) ** 2
         return critical, dry, water

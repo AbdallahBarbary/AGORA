@@ -8,6 +8,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;',
 const num = n => Math.round(n).toLocaleString('en-US');
 const L = n => num(n) + ' L';
 const pct = n => Math.round(n) + '%';
+const precisePct = n => n.toFixed(2) + '%';
 const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 const list = xs => xs.length < 2 ? xs.join('') : xs.slice(0, -1).join(', ') + ' and ' + xs[xs.length - 1];
 const cfg = () => state.config;
@@ -16,14 +17,14 @@ const clockAt = t => { const m = t * cfg().tick_minutes;
   return `Day ${1 + Math.floor(m / 1440)} · ${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; };
 const duration = ticks => { const h = ticks * cfg().tick_minutes / 60; return h % 24 === 0 ? plural(h / 24, 'day') : plural(h, 'hour'); };
 const left = ticks => { const h = Math.ceil(ticks * cfg().tick_minutes / 60), d = Math.floor(h / 24), r = h % 24; return `${d ? d + ' d ' : ''}${r || !d ? r + ' h' : ''} left`.trim(); };
-const dailyUse = () => state.cells.length * state.environment.base_drying_rate * DAY() * cfg().litres_per_point;
+const referenceDailyDemand = () => state.cells.length * state.environment.base_drying_rate * DAY() * cfg().litres_per_point;
 const decisionFor = id => state.requests.find(r => r.cell === id);
 const stateOf = m => m < cfg().critical ? 'crit' : m < cfg().trigger ? 'need' : 'ok';
 const STATE_LABEL = {ok: 'Healthy', need: 'Needs water', crit: 'Critical'};
 const ZONE_VAR = ['--z-north', '--z-east', '--z-west', '--z-south'];   // fixed order, never cycled
 const zoneColor = z => `var(${ZONE_VAR[state.zone_names.indexOf(z)]})`;
 const agentName = n => n === 'Manager' ? 'Manager' : n === 'all' ? 'All agents' : `${n} agent`;
-const POLICY_LABELS = {baseline: 'Baseline', bdi: 'BDI', planning: 'BDI + planning'};
+const POLICY_LABELS = {baseline: 'Baseline', bdi: 'BDI + shared diagnosis', planning: 'BDI + planning (experimental)'};
 const SPEEDS = [{label: 'Slow', hint: '1 cycle every 3 seconds', ms: 3000, cycles: 1}, {label: 'Normal', hint: '4 cycles a second', ms: 250, cycles: 1},
                 {label: 'Fast', hint: 'a day in about 4 seconds', ms: 250, cycles: 3}];
 
@@ -61,6 +62,8 @@ function render() {
   }
   $('scenario').value = state.scenario;
   $('policy').value = state.policy;
+  $('pricing-control').hidden = state.policy !== 'planning';
+  $('pricing').value = state.pricing || 'current';
   renderControls();
   if (view === 'farm') { renderField(); renderManager(); renderTank(); renderPlot(); renderPlan(); if ($('moisture-history').open) drawChart(); }
   else if (view === 'details') { renderMessages(); renderRows(); }
@@ -112,63 +115,85 @@ function plotButton(cell) {
     <span class="pid">${esc(cell.id)}</span><span class="pct">${pct(moisture)}</span></button>`;
 }
 
-// ---------- what the Manager is doing ----------
+// ---------- cycle report ----------
 function renderManager() {
-  const s = state, c = cfg(), a = s.assessment, d = s.requests, ac = s.agent_config;
-  const zoneSize = s.cells.length / s.zone_names.length, limit = Math.floor(zoneSize * ac.stressed_share);
-  $('cycle-label').textContent = s.tick ? `Latest cycle: ${clockAt(s.tick - 1)}` : 'Waiting to start';
-  let box;
-  if (!a) box = ['ok', 'Not assessed yet', 'The Manager assesses the farm every cycle once the simulation runs.'];
-  else if (a.level === 'normal') box = ['ok', 'Normal', `No zone is stressed. A zone is stressed when more than ${limit} of its ${zoneSize} plots are estimated below ${c.trigger}%.`];
-  else if (a.level === 'local') box = ['need', 'Local problem', `${plural(a.stressed.length, 'zone')} ${a.stressed.length === 1 ? 'is' : 'are'} stressed: ${list(a.stressed)}. The rest of the farm is fine.`];
-  else box = ['crit', 'Farm-wide problem', `${a.stressed.length} of ${s.zone_names.length} zones are stressed: ${list(a.stressed)}.`];
-  let html = `<div class="assess ${box[0]}"><div class="k">Farm assessment</div><div class="t">${box[1]}</div><div class="x">${esc(box[2])}</div></div>`;
-  if (a?.shared_outlook) html += `<p class="soft">${esc(a.shared_outlook.message)}</p>`;
-  const findings = a?.shared_outlook?.findings;
-  if (findings?.length) html += findings.map(finding => `<div class="plot-decision">
-    <h3>${esc(finding.label)}</h3>
-    <p class="soft">${esc(finding.interpretation)}</p>
-    <ul class="soft evidence-list">${finding.evidence.map(item => `<li>${esc(item)}</li>`).join('')}</ul>
-  </div>`).join('');
-  const investigation = a?.shared_outlook?.investigation;
+  const a = state.assessment;
+  const report = a?.cycle_report;
+  $('cycle-label').textContent = state.tick ? clockAt(state.tick) : 'Waiting to start';
+  if (!report) {
+    $('manager').innerHTML = '<p class="soft">Step one cycle to see the agents’ decisions and the resulting soil conditions.</p>';
+    return;
+  }
+
+  const {totals, zones} = report;
+  const criticalZones = zones.filter(zone => zone.critical_after > 0).map(zone => zone.zone);
+  const deferredZones = zones.filter(zone => zone.deferred > 0).map(zone => zone.zone);
+  const recovered = zones.reduce((sum, zone) => sum + zone.recovered.length, 0);
+  const newlyCritical = zones.reduce((sum, zone) => sum + zone.newly_critical.length, 0);
+  const scope = {'normal': 'Normal', 'local': 'Local problem', 'farm-wide': 'Farm-wide problem'}[a.level];
+  const remaining = criticalZones.length ? `Critical plots remain in ${list(criticalZones)}.` : 'No plots ended the cycle in the critical range.';
+
+  let html = `<div class="cycle-report">
+    <section><h3>Observed before watering</h3>
+      <p><strong>${esc(scope)}.</strong> The agents estimated ${plural(totals.estimated_dry, 'plot')} below ${cfg().trigger}%.
+      ${a.stressed.length ? `Stressed zones: ${esc(list(a.stressed))}.` : ''}</p></section>
+    <section><h3>Decision</h3>
+      <p>Final requests totaled <strong>${L(totals.requested)}</strong>.
+      ${totals.deferred ? `${esc(list(deferredZones))} deferred ${plural(totals.deferred, 'dose')} after sharing evidence.` : 'No doses were deferred in response to shared evidence.'}</p></section>
+    <section><h3>Water delivered</h3>
+      <p><strong>${L(totals.delivered)}</strong> reached plots this cycle. The shared pump can deliver up to ${L(report.delivery_limit)}
+      and each plot can receive up to ${L(report.plot_limit)}.
+      The tank ended the cycle with ${L(report.tank_remaining)}.</p></section>
+    ${totals.unfilled > .5 ? `<p class="soft">${L(totals.unfilled)} of the final requests remain unfilled and will be reconsidered next cycle.</p>` : ''}
+    ${report.irrigation_drainage > .5 ? `<p class="soft">${L(report.irrigation_drainage)} drained past field capacity.</p>` : ''}
+    <section><h3>Soil after irrigation and weather</h3>
+      <p><strong>Critical plots: ${totals.critical_before} → ${totals.critical_after}.</strong>
+      Plots below the watering threshold: ${totals.dry_before} → ${totals.dry_after}.</p>
+      <p>${recovered} left the critical range; ${newlyCritical} entered it. ${esc(remaining)}</p>
+      ${state.yield_index != null ? `<p>Modeled yield index: <strong>${pct(100 * state.yield_index)}</strong> of water-unlimited yield over this run.</p>` : ''}
+    </section>
+  </div>`;
+
+  const expanded = $('cycle-breakdown')?.open;
+  html += `<details class="disclosure" id="cycle-breakdown" ${expanded ? 'open' : ''}>
+    <summary>Zone breakdown and evidence</summary>
+    <div class="table-box"><table>
+      <caption class="small muted">Simulated soil before → after the cycle</caption>
+      <thead><tr><th scope="col">Zone</th><th scope="col">Dry plots</th><th scope="col">Critical plots</th>
+        <th scope="col">Final request</th><th scope="col">Delivered</th><th scope="col">Deferred doses</th></tr></thead>
+      <tbody>${zones.map(z => `<tr><th scope="row">${esc(z.zone)}</th><td>${z.dry_before} → ${z.dry_after}</td>
+        <td>${z.critical_before} → ${z.critical_after}</td><td>${L(z.requested)}</td>
+        <td>${L(z.delivered)}</td><td>${z.deferred}</td></tr>`).join('')}</tbody>
+    </table></div>
+    ${zones.map(z => {
+      const changed = [];
+      if (z.recovered.length) changed.push(`Left critical: ${z.recovered.join(', ')}.`);
+      if (z.newly_critical.length) changed.push(`Became critical: ${z.newly_critical.join(', ')}.`);
+      if (z.still_critical?.length) changed.push(`Still critical: ${z.still_critical.join(', ')}.`);
+      return changed.length ? `<p class="soft small">${esc(z.zone)} · ${esc(changed.join(' '))}</p>` : '';
+    }).join('')}`;
+
+  const outlook = a.shared_outlook;
+  if (outlook) html += `<p class="soft">${esc(outlook.message)}</p>`;
+  for (const finding of outlook?.findings || []) {
+    html += `<div class="plot-decision">
+      <h3>${esc(finding.label)}</h3>
+      <p class="soft">${esc(finding.interpretation)}</p>
+      <ul class="soft evidence-list">${finding.evidence.map(item => `<li>${esc(item)}</li>`).join('')}</ul>
+    </div>`;
+  }
+  const investigation = outlook?.investigation;
   if (investigation) html += `<div class="plot-decision">
     <h3>Diagnostic investigation · cycle ${investigation.cycle}</h3>
     <p class="soft">${esc(investigation.message)}</p>
     ${investigation.plot_ids?.length ? `<p class="soft">Evidence: ${esc(investigation.plot_ids.join(', '))}.</p>` : ''}
   </div>`;
-  if (!s.tick) {
-    html += `<p class="soft">No cycles have run yet. Press Play or Step one cycle to start. Each cycle is ${c.tick_minutes} simulated minutes.</p>`;
-    $('manager').innerHTML = html; return;
-  }
-  const ok = d.filter(x => x.status === 'approved').length, cut = d.filter(x => x.status === 'adjusted').length, no = d.filter(x => x.status === 'rejected').length;
-  const asked = d.reduce((t, x) => t + x.amount, 0), given = d.reduce((t, x) => t + x.allocated, 0), lines = [];
-  if (!d.length) {
-    const below = s.cells.filter(x => x.moisture < c.trigger).length;
-    lines.push('No plot asked for water this cycle.');
-    if (below) lines.push(`<span class="minor">${plural(below, 'plot')} ${below === 1 ? 'is' : 'are'} below ${c.trigger}%, but ${below === 1 ? 'its agent' : 'their agents'} chose to wait (still collecting readings, or water is being rationed).</span>`);
-  } else {
-    lines.push(`${plural(d.length, 'plot')} asked for water, ${L(asked)} in total.`);
-    lines.push(`${ok} approved in full, ${cut} reduced and ${no} rejected${given ? `, ${L(given)} sent out` : ''}.`);
-    if (a?.irrigation_plan) lines.push('The Manager authorized only the current step of the irrigation plan.');
-    else if (!given && s.tank <= 0) lines.push('The tank was empty, so every request was rejected.');
-    else if (a?.shortage) lines.push(`There was not enough water for everyone. Plots below ${c.critical}% were served first; the other requests shared what was left in proportion to what each asked for.`);
-    else lines.push('There was enough water, so every request was approved in full.');
-  }
-  const scarcity = Math.max(0, 1 - s.tank / ac.comfortable_tank);
-  if (scarcity > 0) lines.push(`<span class="minor">The tank is below ${L(ac.comfortable_tank)}, so the Manager has raised the water price to ×${(1 + ac.scarcity_price * scarcity).toFixed(1)}: agents weigh water use more heavily.</span>`);
-  html += `<div class="lines">${lines.map(t => `<p>${t}</p>`).join('')}</div>
-    <div class="stats"><div class="stat"><div class="k">Asked</div><div class="v">${d.length}</div></div>
-      <div class="stat"><div class="k"><span class="dot" style="background:#3F7A3A"></span>Approved</div><div class="v">${ok}</div></div>
-      <div class="stat"><div class="k"><span class="dot" style="background:#C99A2E"></span>Reduced</div><div class="v">${cut}</div></div>
-      <div class="stat"><div class="k"><span class="dot" style="background:#C8664A"></span>Rejected</div><div class="v">${no}</div></div></div>`;
-  const sh = a?.shortage;
-  if (sh && sh.available > 0) {
-    const tags = (label, zones) => zones.length ? `<div><span class="label">${label}</span><div class="zone-tags">${zones.map(z => `<span>${esc(z)}</span>`).join('')}</div></div>` : '';
-    html += `<div class="short"><div class="t">Water is short</div>
-      <div class="pair"><div><div class="label">Asked for</div><div class="v">${L(sh.requested)}</div></div><div><div class="label">Available in the tank</div><div class="v">${L(sh.available)}</div></div></div>
-      ${tags(a.irrigation_plan ? 'Critical requests in' : 'Critical plots served first in', sh.prioritised)}${tags('Normal requests reduced in', sh.reduced)}${tags('Normal requests got nothing in', sh.delayed)}</div>`;
-  }
-  $('manager').innerHTML = html;
+  const signal = state.water_price;
+  if (signal) html += `<p class="soft">Water price ×${signal.price.toFixed(2)}.
+    ${signal.projection ? `Next 24 h: ${L(signal.projection.overflow)} projected spill,
+      ${L(signal.projection.unmet)} unmet demand, ${L(signal.projection.ending)} projected ending tank balance.` :
+      'Price uses the tank level before watering.'}</p>`;
+  $('manager').innerHTML = html + '</details>';
 }
 
 function renderPlan() {
@@ -194,12 +219,12 @@ function renderPlan() {
 
 // ---------- water tank ----------
 function renderTank() {
-  const s = state, full = s.capacity, share = s.tank / full, use = dailyUse();
+  const s = state, full = s.capacity, share = s.tank / full, use = referenceDailyDemand();
   $('tank-ref').innerHTML = `Capacity <b style="color:var(--text)">${L(full)}</b>`;
   $('tank').innerHTML = `<div class="tank-level"><b>${L(s.tank)}</b><span class="soft">${share > 1 ? 'more than a full tank' : `of ${L(full)} · ${Math.round(share * 100)}% full`}</span></div>
     <div class="meter${share < .1 ? ' low' : ''}" role="meter" aria-label="Tank level" aria-valuemin="0" aria-valuemax="${full}" aria-valuenow="${Math.round(Math.min(s.tank, full))}"><span style="width:${Math.min(100, share * 100).toFixed(1)}%"></span></div>
     <div class="scale"><span>0 L</span><span>${L(full)} (full)</span></div>
-    <div class="pair-loose"><div><div class="label">Covers about</div><div class="v">${s.tank > 0 ? `${(s.tank / use).toFixed(1)} days of average use` : 'Nothing'}</div><div class="label">The farm uses about ${L(Math.round(use / 1000) * 1000)} a day on average</div></div>
+    <div class="pair-loose"><div><div class="label">Covers about</div><div class="v">${s.tank > 0 ? `${(s.tank / use).toFixed(1)} days at reference demand` : 'Nothing'}</div><div class="label">Reference demand is ${L(Math.round(use / 1000) * 1000)} per day</div></div>
       <div><div class="label">Supply into the tank</div><div class="v">${s.pump_off_left ? 'Stopped' : `${L(s.supply_per_day)} a day`}</div>
         <div class="label">${s.pump_off_left ? `Pump failure, ${left(s.pump_off_left)}` : `The farm's daily water quota`}</div></div></div>
     <div class="label">Used so far ${L(s.used)} · supplied ${L(s.supplied)}${s.added ? ` · topped up ${L(s.added)}` : ''}${s.spilled ? ` · overflowed ${L(s.spilled)} while full` : ''}</div>
@@ -222,6 +247,7 @@ function renderPlot() {
   const est = p && `estimated it at ${pct(p.level)} and expected about ${pct(p.forecast)} in an hour`;
   let agent, mgr = 'Nothing to decide for this plot this cycle.';
   const bdi = p?.bdi;
+  const air = bdi?.belief.weather;
   if (!p) agent = `No cycles have run yet, so the ${zone} agent has not looked at this plot.`;
   else if (bdi) agent = `${bdi.intention.reason} ${p.amount ? `Requested ${L(p.amount)}.` : 'Monitoring this cycle.'}`;
   else if (p.warming_up) agent = `The ${zone} agent has ${plural(p.readings, 'reading')} of this plot so far and waits for ${s.agent_config.min_readings} before acting, because one reading can be off by ±${c.sensor_noise.toFixed(1)} points.`;
@@ -238,8 +264,9 @@ function renderPlot() {
     <span class="badge ${st}">${STATE_LABEL[st]}</span></div>
     <div class="plot-summary">
       <div><div class="label">Soil moisture</div><strong>${pct(cell.moisture)}</strong></div>
-      ${p ? `<div><div class="label">Forecast before watering</div><strong>${pct(p.forecast)}</strong></div>` : ''}
+      ${p ? `<div><div class="label">Forecast before watering</div><strong>${air ? precisePct(p.forecast) : pct(p.forecast)}</strong></div>` : ''}
     </div>
+    ${air ? `<p class="soft small">Forecast uses ${air.temperature.toFixed(1)} °C and ${pct(air.humidity)} relative humidity.</p>` : ''}
     ${bdi ? `<div class="plot-decision">
       <h3>Intention</h3>
       <p><strong>${esc(bdi.intention.goal)}${bdi.intention.target == null ? '' : ` to ${pct(bdi.intention.target)}`}</strong> · ${esc(bdi.intention.transition)}</p>
@@ -249,7 +276,10 @@ function renderPlot() {
     ${p ? `<div class="plot-allocation"><span>Requested <b>${L(p.amount)}</b></span><span>Delivered <b>${L(r?.allocated || 0)}</b></span></div>` : ''}
     <details class="disclosure" id="plot-context" ${expanded ? 'open' : ''}>
       <summary>Plot history and readings</summary>
-      ${p ? `<p class="soft">Start of cycle: sensor ${pct(p.reading)}, estimate ${pct(p.level)} from ${plural(p.readings, 'reading')}.</p>` : ''}
+      ${p ? `<p class="soft">Start of cycle: ${p.reading == null ? 'sensor unavailable; estimate carried forward' : `sensor ${pct(p.reading)}`}.
+        Agent estimate: ${pct(p.level)}.</p>` : ''}
+      ${air ? `<p class="soft">From soil readings alone: <b>${precisePct(air.soil_only_forecast)}</b>.
+        With temperature and humidity: <b>${precisePct(p.forecast)}</b>.</p>` : ''}
       ${bdi ? `<p class="soft">Goals: ${esc(bdi.desires.join(' · '))}. Active since cycle ${bdi.intention.since}; review at cycle ${bdi.intention.review_at}.</p>
         ${bdi.belief.previous_allocation != null ? `<p class="soft">Previous allocation: ${L(bdi.belief.previous_allocation)}.</p>` : ''}` : ''}
       ${r ? `<p class="soft">${esc(mgr)}</p>` : ''}
@@ -447,33 +477,44 @@ async function saveCurrentRun() {
     $('run-feedback').textContent = `Could not save this run: ${error.message}`;
   } finally { button.disabled = state.tick < 1; }
 }
-function renderCompareChart(metric, label, maximum, formatter, colorIndex) {
+function renderCompareChart(runs, metric, label, maximum, formatter) {
   const colors = ['var(--z-north)', 'var(--z-east)', 'var(--z-west)', 'var(--z-south)'];
   const max = Math.max(maximum, 1);
-  return `<section class="compare-chart"><h3>${label}</h3>${comparisonRuns.map((run, i) => {
+  return `<section class="compare-chart"><h3>${label}</h3>${runs.map((run, i) => {
     const value = Number(run.summary[metric] || 0), width = Math.min(100, value / max * 100);
     return `<div class="compare-bar-row"><span class="compare-bar-name" title="${esc(run.name)}">${esc(run.name)}</span>
       <span class="compare-bar-track"><i style="width:${width}%;background:${colors[i % colors.length]}"></i></span>
       <b>${formatter(value)}</b></div>`;
   }).join('')}</section>`;
 }
-let comparisonRuns = [];
 function renderRunComparison() {
-  comparisonRuns = runHistory.filter(run => selectedRunIds.has(run.id)).slice(0, 4);
+  const comparisonRuns = runHistory.filter(run => selectedRunIds.has(run.id)).slice(0, 4);
   $('compare-panel').hidden = comparisonRuns.length < 2;
   if (comparisonRuns.length < 2) return;
-  const maxUsed = Math.max(...comparisonRuns.map(r => Number(r.summary.used || 0)));
-  $('compare-charts').innerHTML = renderCompareChart('average_moisture', 'Average plot moisture', 100, v => `${pct(v)}`, 0) +
-    renderCompareChart('used', 'Irrigation applied', maxUsed, L, 0);
+  const summaries = comparisonRuns.map(run => run.summary);
+  const matchingConditions = summaries.every(s => s.simulation_model && s.seed != null) &&
+    new Set(comparisonRuns.map(({scenario, summary: s}) =>
+      JSON.stringify([scenario, s.simulation_model, s.seed, s.pricing, s.simulated_hours]))).size === 1;
+  $('compare-context').textContent = matchingConditions
+    ? 'Scenario, model, seed, duration, and pricing match. Check for manual events before attributing differences to policy.'
+    : 'Runs differ in scenario, model, seed, duration, or pricing, or an older run lacks this information.';
+  const maxUsed = Math.max(...summaries.map(s => Number(s.used || 0)));
+  $('compare-charts').innerHTML = renderCompareChart(comparisonRuns, 'average_moisture', 'Average plot moisture', 100, pct) +
+    renderCompareChart(comparisonRuns, 'used', 'Irrigation applied', maxUsed, L);
   $('compare-head').innerHTML = `<tr><th>Measure</th>${comparisonRuns.map(r => `<th>${esc(r.name)}<small>${esc(r.summary.scenario_name || r.scenario)}</small></th>`).join('')}</tr>`;
   const rows = [
     ['Agent policy', r => POLICY_LABELS[r.summary.policy] || 'Baseline'],
+    ['Water pricing', r => r.summary.pricing === 'forecast' ? '24-hour forecast' : 'Current tank level'],
+    ['Simulation model', r => r.summary.simulation_model === 'flow-limited' ? 'Flow-limited' : 'Earlier or unrecorded'],
+    ['Seed', r => r.summary.seed ?? 'Unrecorded'],
     ['Duration', r => runHours(r.summary.simulated_hours)],
     ['Average moisture', r => pct(r.summary.average_moisture)],
     ['Plots below critical', r => `${r.summary.critical_plots} / ${r.summary.plot_count}`],
     ['Final tank', r => `${L(r.summary.tank)} / ${L(r.summary.capacity)}`],
     ['Irrigation applied', r => L(r.summary.used)],
     ['Water supplied', r => L(r.summary.supplied)],
+    ['Tank overflow', r => r.summary.spilled == null ? 'Unrecorded' : L(r.summary.spilled)],
+    ['Modeled yield index', r => r.summary.yield_index == null ? 'Unrecorded' : pct(100 * r.summary.yield_index)],
     ['Evaporation', r => L(r.summary.evaporated)],
     ['Latest-cycle decisions', r => { const d=r.summary.latest_decisions||{}; return `${d.approved||0} approved / ${d.adjusted||0} adjusted / ${d.rejected||0} rejected`; }],
   ];
@@ -512,16 +553,16 @@ const WALKTHROUGH = [
     caption: 'Follow one plot in East. Its sensor gives an imperfect reading. We can see the true soil moisture in the simulator, while East has to estimate it from observations.',
     takeaway: 'The reading is evidence the agent can use. The true moisture shown here is visible to the viewer.'},
   {label: 'Make a plan', title: 'East considers a small refill',
-    caption: 'East estimates the plot’s moisture and forecasts where it may be in an hour. Based on that forecast, it initially intends to apply a protective dose.',
+    caption: 'East estimates the plot’s moisture, then uses temperature and humidity to forecast where it may be in an hour. Based on that forecast, it initially intends to apply a protective dose.',
     takeaway: 'This is BDI in action: East forms a belief, weighs its goals, and chooses an intention.'},
   {label: 'Share evidence', title: 'North reports a more urgent need',
     caption: 'Each zone sends evidence to the Manager. North reports plots in critical condition. The Manager combines the four reports and tells the agents what the farm can afford.',
     takeaway: 'East can now judge its own request in the context of the whole farm.'},
   {label: 'Revise the plan', title: 'East decides its plot can wait',
-    caption: 'East learns that the urgent requests can use the available tank. Its own plot is forecast to stay outside critical moisture until the next review, so East defers its dose for this cycle.',
+    caption: 'East learns that urgent requests can use the pump’s delivery capacity this cycle. Its own plot is forecast to stay outside critical moisture until the next review, so East defers its dose.',
     takeaway: 'The shared report changes East’s proposal before the Manager allocates water.'},
-  {label: 'Allocate water', title: 'The Manager fits the requests to the tank',
-    caption: 'The Manager checks the final requests. Critical plots share the water first. When the tank cannot cover all of their requests, the Manager reduces those doses.',
+  {label: 'Allocate water', title: 'The Manager fits the requests to the pump',
+    caption: 'The Manager checks the tank, the shared pump, and each plot’s emitter. Critical plots share what can be delivered this cycle. Unfilled doses have to wait.',
     takeaway: 'Only approved water is applied to the farm.'},
   {label: 'See the result', title: 'The soil changes. The agents observe again.',
     caption: 'Irrigation and weather change the soil over the half-hour. The next sensor readings give each zone fresh evidence, including whether an intention should be kept or revised.',
@@ -545,7 +586,7 @@ async function startWalkthrough() {
     const northDecision = after.requests.find(request => request.zone === 'North' && request.allocated > 0);
     const north = after.cells.find(cell => cell.id === northDecision?.cell);
     if (!east || !north) throw new Error('The example did not produce the expected decisions.');
-    walkthrough = {before: run.before, after, east, north, northDecision};
+    walkthrough = {before: run.before, after, east, north, northDecision, weatherComparison: run.weather_comparison};
     if (view === 'walkthrough') renderWalkthrough();
   } catch (error) {
     if (view !== 'walkthrough') return;
@@ -573,7 +614,7 @@ function renderWalkthrough() {
 }
 
 function walkthroughFigures() {
-  const {before, after, east, north, northDecision} = walkthrough;
+  const {before, after, east, north, northDecision, weatherComparison} = walkthrough;
   const plan = east.plan, bdi = plan.bdi, outlook = after.assessment.shared_outlook;
   const card = (label, value, detail = '') => `<div class="walkthrough-metric"><span>${esc(label)}</span>
     <strong>${esc(value)}</strong>${detail ? `<small>${esc(detail)}</small>` : ''}</div>`;
@@ -588,14 +629,22 @@ function walkthroughFigures() {
       </figure>`;
     case 1:
       return cards(card(`${east.id} · actual soil moisture`, pct(before[east.id]), 'Before watering'),
-        card('Sensor reading', pct(plan.reading), 'What East observes'));
+        card('Sensor reading', plan.reading == null ? 'Unavailable' : pct(plan.reading), 'What East observes'));
     case 2:
       return cards(card('Estimated moisture', pct(plan.level), `Based on ${plural(plan.readings, 'reading')}`),
-        card('Forecast in one hour', pct(plan.forecast), 'If no more water is added'),
-        card('Initial proposal', L(bdi.proposed_litres), 'Protective dose'));
+        card('Forecast in one hour', precisePct(plan.forecast), 'If no more water is added'),
+        card('Initial proposal', L(bdi.proposed_litres), 'Protective dose')) +
+        (weatherComparison?.length ? `<details class="disclosure weather-comparison">
+          <summary>Compare the same soil reading in different weather</summary>
+          <p class="soft">In a separate example, both runs start with plot ${esc(weatherComparison[0].plot)} reading
+          ${precisePct(weatherComparison[0].reading)} soil moisture. The tank and water price are the same.</p>
+          ${cards(...weatherComparison.map(run => card(
+            run.label, run.requested ? `Request ${L(run.requested)}` : 'Wait',
+            `${run.temperature.toFixed(1)} °C · ${pct(run.humidity)} humidity · ${precisePct(run.forecast)} forecast`)))}
+        </details>` : '');
     case 3:
       return cards(card('North’s urgent requests', L(outlook.reports.find(report => report.zone === 'North').urgent_demand)),
-        card('Available in the tank', L(outlook.tank)),
+        card('Delivery budget this cycle', L(outlook.deliverable), `${L(outlook.tank)} stored in the tank`),
         card('All urgent requests', L(outlook.urgent_demand), 'Reports combined by the Manager'));
     case 4:
       return cards(card(`${east.id} · before sharing`, L(bdi.proposed_litres), 'Apply a protective dose'),
@@ -603,10 +652,13 @@ function walkthroughFigures() {
     case 5:
       return cards(card(`${north.id} · requested`, L(northDecision.amount)),
         card(`${north.id} · delivered`, L(northDecision.allocated)),
-        card('Water remaining', L(after.tank), 'After allocation'));
+        card(`${north.id} · unfilled`, L(northDecision.amount - northDecision.allocated), 'For the next review'));
     case 6:
+      const totals = after.assessment.cycle_report?.totals;
       return cards(card(`${north.id} · soil moisture`, `${pct(before[north.id])} → ${pct(north.moisture)}`, `${L(northDecision.allocated)} delivered`),
-        card(`${east.id} · soil moisture`, `${pct(before[east.id])} → ${pct(east.moisture)}`, 'Refill deferred'));
+        card(`${east.id} · soil moisture`, `${pct(before[east.id])} → ${pct(east.moisture)}`, 'Refill deferred'),
+        ...(totals ? [card('Critical plots across the farm', `${totals.critical_before} → ${totals.critical_after}`,
+          'Before → after the cycle')] : []));
   }
 }
 
@@ -644,11 +696,14 @@ document.addEventListener('click', e => {
   if (t.dataset.filter) { msgFilter = t.dataset.filter; renderMessages(); }
   if (t.dataset.action === 'refill') api('refill', {});
 });
-const reset = () => { pause(); selected = null; flash = ''; api('reset', {scenario: $('scenario').value, policy: $('policy').value}); };
+const reset = () => {
+  pause(); selected = null; flash = '';
+  api('reset', {scenario: $('scenario').value, policy: $('policy').value, pricing: $('pricing').value});
+};
 $('run').onclick = play;
 $('step').onclick = () => { pause(); api('step', {cycles: 1}); };
 $('skip').onclick = () => { pause(); api('step', {cycles: DAY()}); };
-$('reset').onclick = reset; $('scenario').onchange = reset; $('policy').onchange = reset;
+$('reset').onclick = reset; $('scenario').onchange = reset; $('policy').onchange = reset; $('pricing').onchange = reset;
 $('refill').onclick = () => api('refill', {});
 $('demo-start').onclick = startWalkthrough;
 $('demo-next').onclick = advanceWalkthrough;

@@ -6,7 +6,7 @@ this note records where they came from so they can be fetched again. Downloaded 
 - `uscrn/` is used: `python calibrate.py` (in the project root) reads the two Tucson files and
   re-derives every FITTED weather number in `environment.py` (temperature cycle, heat effect on
   drying, shower chance, length and intensity), then compares them with the code. A unit test runs
-  the same check when these files are present. To recreate the folder, download the four files
+  the same check when these files are present. To recreate the folder, download the files
   below from the source URL into `data/uscrn/`.
 - `mendeley/` is not used by the code yet.
 
@@ -20,6 +20,8 @@ Source: https://www.ncei.noaa.gov/pub/data/uscrn/products/hourly02/ (public doma
 | `CRNH0203-2025-AZ_Tucson_11_W.txt` | 8,760 hours | `8a3f9e470c96557cb21a0e1bab0f556630f4c8ec50965666a8f5a32a0677ea75` |
 | `HEADERS.txt` (column names and units) | | `7a321027feb186ed49bead2d4315081270b9a2b8f03adaac9905f545fe4cc7a1` |
 | `README.txt` (field descriptions) | | `4ace9cbbb3d63c98d8bbcf909e626d98ee4cc2ab8c1e4e59eece88eeec665872` |
+
+For held-out validation, download [the 2023 Tucson hourly file](https://www.ncei.noaa.gov/pub/data/uscrn/products/hourly02/2023/CRNH0203-2023-AZ_Tucson_11_W.txt) to `data/uscrn/`. Its SHA-256 is `475f7431494dbdf7e1dce391fad901ae5feb4655f75df5b38cb069c880562ad6`. Run `python validate_model.py` from the project root. The replay uses 2024–2025 for fitting and 2023 for scoring.
 
 Station: Tucson 11 W, Arizona, WBAN 53131, 32.24 N, 111.17 W. Whitespace-separated, 38 columns.
 Times are hour-ending; UTC and local standard time are both given.

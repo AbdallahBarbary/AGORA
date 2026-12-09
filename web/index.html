@@ -68,7 +68,8 @@
       </div>
       <div class="ctl-row">
         <label class="inline"><span class="strong">Scenario</span><select id="scenario"></select></label>
-        <label class="inline"><span class="strong">Agent policy</span><select id="policy"><option value="baseline">Baseline</option><option value="bdi">BDI</option><option value="planning">BDI + planning</option></select></label>
+        <label class="inline"><span class="strong">Agent policy</span><select id="policy"><option value="bdi">BDI + shared diagnosis</option><option value="baseline">Baseline (comparison)</option><option value="planning">BDI + planning (experimental)</option></select></label>
+        <label class="inline" id="pricing-control" hidden><span class="strong">Water pricing</span><select id="pricing"><option value="current">Current tank level</option><option value="forecast">24-hour forecast</option></select></label>
       </div>
       <details class="disclosure">
         <summary>Simulation options</summary>
@@ -77,7 +78,7 @@
           <button id="reset" class="btn">Reset</button>
           <div class="segmented" role="group" aria-label="Speed"><span class="seg-label">Speed</span><span id="speeds"></span></div>
         </div>
-        <p class="note">Changing the scenario or policy restarts the simulation.</p>
+        <p class="note">Changing the scenario, policy, or pricing restarts the simulation.</p>
       <div class="ctl-row option-row events" aria-label="Trigger an event">
         <button class="btn event" data-event="heatwave">
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="var(--heat-icon)" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>
@@ -115,7 +116,7 @@
           <div id="plan-content"></div>
         </details>
         <details class="card disclosure">
-          <summary>Manager overview <span class="mono small muted" id="cycle-label"></span></summary>
+          <summary>Farm cycle report <span class="mono small muted" id="cycle-label"></span></summary>
           <div id="manager" aria-live="polite"></div>
         </details>
         <details class="card disclosure">
@@ -189,6 +190,7 @@
       </div>
     </section>
     <section id="compare-panel" class="card compare-panel" hidden>
+      <p id="compare-context" class="note"></p>
       <div class="card-head"><div><h2>Run comparison</h2><p class="note">Compare the selected results using the same simulation measures.</p></div>
         <button id="close-comparison" class="btn">Close</button></div>
       <div id="compare-charts" class="compare-charts"></div>

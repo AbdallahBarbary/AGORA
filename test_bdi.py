@@ -3,11 +3,12 @@ from dataclasses import replace
 
 from engine import Config, Farm, ZONES
 from environment import EnvironmentConfig
+from forecast import AirDryingModel
 
 
 class BDIFarmTests(unittest.TestCase):
-    def farm(self, policy='bdi'):
-        return Farm('one-zone', config=replace(Config(), sensor_noise=0),
+    def farm(self, policy='bdi', **config_overrides):
+        return Farm('one-zone', config=replace(Config(), sensor_noise=0, soil_dropout_rate=0, **config_overrides),
                     env=replace(EnvironmentConfig(), base_drying_rate=0, rain_chance=0),
                     policy=policy)
 
@@ -31,16 +32,16 @@ class BDIFarmTests(unittest.TestCase):
     def test_farm_feedback_can_complete_an_intention(self):
         farm = self.farm()
         plot = next(cell for cell in farm.cells if cell['id'] == 'N-01')
-        plot['moisture'] = 45
+        plot['moisture'] = 49
         for cell in farm.cells:
             if cell is not plot:
                 cell['moisture'] = 80
         farm.step()
-        self.assertAlmostEqual(farm.used, 560)
+        self.assertAlmostEqual(farm.used, 112)
 
         farm.step()
         assessment = farm.assessments['N-01']
-        self.assertAlmostEqual(assessment['bdi']['belief']['previous_allocation'], 560)
+        self.assertAlmostEqual(assessment['bdi']['belief']['previous_allocation'], 112)
         self.assertEqual(assessment['bdi']['intention']['transition'], 'completed')
         self.assertEqual(assessment['option'], 'wait')
 
@@ -51,7 +52,7 @@ class BDIFarmTests(unittest.TestCase):
         self.assertNotIn('bdi', farm.assessments['N-01'])
 
     def test_scarcity_can_revise_an_unfinished_intention(self):
-        farm = self.farm()
+        farm = self.farm(delivery_litres_per_hour=60_000, emitter_mm_per_hour=60)
         farm.trigger('pump')
         for cell in farm.cells:
             cell['moisture'] = 42
@@ -112,3 +113,36 @@ class BDIFarmTests(unittest.TestCase):
         self.assertTrue(any(a['bdi']['intention']['transition'] == 'revised'
                             and a['bdi'].get('shared_evidence')
                             for a in farm.assessments.values()))
+
+    def test_hotter_drier_air_can_change_the_action_at_the_same_moisture(self):
+        config = replace(Config(), sensor_noise=0, soil_dropout_rate=0)
+        env = replace(EnvironmentConfig(), rain_chance=0)
+        typical, hot = [Farm(config=config, env=env, policy='bdi') for _ in range(2)]
+        hot.trigger('heatwave')
+        for farm in (typical, hot):
+            farm.tick = 720 // farm.config.tick_minutes
+            farm.cells[0]['moisture'] = 50.50
+            farm.step()
+        cool_plan, warm_plan = [farm.assessments['N-01'] for farm in (typical, hot)]
+        self.assertEqual(cool_plan['reading'], warm_plan['reading'])
+        self.assertEqual(cool_plan['level'], warm_plan['level'])
+        self.assertEqual(typical.water_price['price'], hot.water_price['price'])
+        self.assertLess(warm_plan['forecast'], cool_plan['forecast'])
+        self.assertEqual(cool_plan['option'], 'wait')
+        self.assertEqual(warm_plan['option'], 'protect')
+        self.assertGreater(warm_plan['amount'], 0)
+
+    def test_humidity_changes_drying_without_a_temperature_change(self):
+        model = AirDryingModel(EnvironmentConfig(), window=3)
+        expected = model.observe(dict(temperature=22.6, expected_humidity=50, humidity=50))
+        dry = model.observe(dict(temperature=22.6, expected_humidity=50, humidity=30))
+        self.assertGreater(dry['loss_per_cycle'], expected['loss_per_cycle'])
+        self.assertAlmostEqual(dry['extra_loss_per_cycle'],
+                               dry['loss_per_cycle'] - expected['loss_per_cycle'])
+
+    def test_steady_air_does_not_get_added_on_top_of_an_established_trend(self):
+        model = AirDryingModel(EnvironmentConfig(), window=3)
+        air = dict(temperature=30, expected_humidity=50, humidity=30)
+        model.observe(air)
+        model.observe(air)
+        self.assertAlmostEqual(model.observe(air)['extra_loss_per_cycle'], 0)

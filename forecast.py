@@ -1,4 +1,6 @@
 """Moisture forecasting behind a small interface, so a trained model can replace the rule later."""
+from collections import deque
+from statistics import mean
 from typing import Protocol, Sequence
 
 
@@ -40,3 +42,23 @@ class TrendForecaster:
             slope = sum((i - mean_x) * (y - mean_y) for i, y in enumerate(dry)) / sxx
         now = mean_y + slope * (n - 1 - mean_x) + added[-1]   # fitted value at the latest reading
         return max(0.0, min(100.0, now + slope * horizon))
+
+
+class AirDryingModel:
+    """Translate a zone's air observations into estimated moisture loss per cycle."""
+
+    def __init__(self, environment, window):
+        self.env = environment
+        # A window of N soil observations spans N - 1 completed intervals.
+        self.recent = deque(maxlen=max(0, window - 1))
+
+    def observe(self, air):
+        heat_effect = self.env.drying_per_degree * (air['temperature'] - self.env.mean_temp)
+        humidity_effect = self.env.drying_per_humidity_point * (air['expected_humidity'] - air['humidity'])
+        factor = max(self.env.min_drying_factor, 1 + heat_effect + humidity_effect)
+        loss = self.env.base_drying_rate * factor * air.get('demand_factor', 1.0)
+        # The trend already reflects past weather. Only adjust its future slope
+        # by the difference from the weather observed during those intervals.
+        past_loss = mean(self.recent) if self.recent else loss
+        self.recent.append(loss)
+        return dict(air, loss_per_cycle=loss, extra_loss_per_cycle=loss - past_loss)

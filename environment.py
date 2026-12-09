@@ -45,6 +45,17 @@ class EnvironmentConfig:
     manual_water_litres: float = 1000   # hand-watering one cell (~9 points), from outside the shared tank
     refill_litres: float = 5000      # the dashboard's "Top up tank": litres added at once (up to the tank's capacity)
     pump_failure_ticks: int = 48     # "Pump failure": the supply into the tank stops for 1 day
+    drying_per_humidity_point: float = .01  # ASSUMPTION for agent forecasts only: 1% more drying per RH point below typical
+    latitude: float = 32.24                 # Tucson 11 W station location
+    start_day_of_year: int = 145            # ASSUMPTION: late-spring start
+    seasonal_swing_c: float = 8.0           # ASSUMPTION: amplitude around the annual temperature mean
+    warmest_day: int = 200                  # ASSUMPTION: seasonal temperature peak
+    night_demand_fraction: float = .08       # ASSUMPTION: residual non-solar share of daily demand
+    crop_start_age_days: int = 55
+    crop_stages: tuple = (25, 35, 40, 25)   # days in initial, development, mid, late stages
+    crop_factors: tuple = (.60, 1.15, .80)  # initial, mid, late coefficients relative to midseason
+    soil_evaporation_share: float = .15     # ASSUMPTION: share of potential ET not subject to crop stress
+    yield_response: float = 1.05             # FAO-33 seasonal tomato yield response
 
 
 def smooth_field(rng, rows, cols, passes):
@@ -100,7 +111,41 @@ class Weather:
     def typical_temperature(self, tick):
         """Expected day/night cycle used as a reference for sensor observations."""
         e = self.env
-        return e.mean_temp + e.temp_amplitude * math.cos(2 * math.pi * (self.hour(tick) - e.peak_hour) / 24)
+        seasonal = e.seasonal_swing_c * math.cos(2 * math.pi * (self.day_of_year(tick) - e.warmest_day) / 365)
+        return e.mean_temp + seasonal + e.temp_amplitude * math.cos(2 * math.pi * (self.hour(tick) - e.peak_hour) / 24)
+
+    def day_of_year(self, tick):
+        return (self.env.start_day_of_year - 1 + tick * self.tick_minutes // 1440) % 365 + 1
+
+    def daylight_hours(self, day):
+        declination = .409 * math.sin(2 * math.pi * day / 365 - 1.39)
+        angle = -math.tan(math.radians(self.env.latitude)) * math.tan(declination)
+        return 24 * math.acos(max(-1.0, min(1.0, angle))) / math.pi
+
+    def solar_factor(self, tick):
+        """Normalize a daylight curve to a daily mean of one with a night floor."""
+        daylight = self.daylight_hours(self.day_of_year(tick))
+        if daylight <= 0:
+            return 1.0
+        hour = self.hour(tick + .5)
+        since_sunrise = hour - (12 - daylight / 2)
+        daylight_curve = math.sin(math.pi * since_sunrise / daylight) if 0 < since_sunrise < daylight else 0.0
+        floor = self.env.night_demand_fraction
+        return floor + (1 - floor) * 12 * math.pi / daylight * daylight_curve
+
+    def crop_factor(self, tick):
+        """Interpolate the configured crop-stage curve, normalized to midseason."""
+        initial, development, middle, late = self.env.crop_stages
+        start, peak, end = self.env.crop_factors
+        age = self.env.crop_start_age_days + tick * self.tick_minutes / 1440
+        if age < initial:
+            coefficient = start
+        elif age < initial + development:
+            coefficient = start + (peak - start) * (age - initial) / development
+        else:
+            late_progress = min(1.0, max(0.0, age - initial - development - middle) / late)
+            coefficient = peak + (end - peak) * late_progress
+        return coefficient / peak
 
     def temperature(self, tick):
         """Smooth day/night cycle with any active heat event."""
@@ -145,8 +190,10 @@ class Weather:
             factor *= self.env.drought_drying_factor
         self.heatwave_left = max(0, self.heatwave_left - 1)
         self.drought_left = max(0, self.drought_left - 1)
+        solar, crop = self.solar_factor(tick), self.crop_factor(tick)
         return dict(temperature=temperature, humidity=max(0.0, min(100.0, humidity)),
-                    drying_factor=factor, rain=rain)
+                    drying_factor=factor, solar_factor=solar, crop_factor=crop,
+                    potential_factor=factor * solar * crop, rain=rain)
 
     def start_heatwave(self, ticks=None):
         """Raise temperatures for `ticks` cycles, heatwave_ticks by default (restarts if already active)."""
@@ -161,6 +208,7 @@ class Weather:
         """Conditions shown on the dashboard for the current clock time."""
         temperature = self.temperature(tick)
         factor = self.drying_factor(temperature) * (self.env.drought_drying_factor if self.drought_left else 1)
-        return dict(temperature=temperature, drying_factor=factor,
+        return dict(temperature=temperature, drying_factor=factor, day_of_year=self.day_of_year(tick),
+                    solar_factor=self.solar_factor(tick), crop_factor=self.crop_factor(tick),
                     raining=self.rain_left > 0, rain_rate=self.rain_rate if self.rain_left else 0.0,
                     heatwave_left=self.heatwave_left, drought_left=self.drought_left)

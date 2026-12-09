@@ -75,7 +75,7 @@ class PlanningTests(unittest.TestCase):
         ]
         manager = ManagerAgent()
         allocations, plan = IrrigationPlanner().plan(
-            requests, 1, 400, 0, Config(), manager.allocate)
+            requests, 1, 400, 0, replace(Config(), emitter_mm_per_hour=8), manager.allocate)
 
         self.assertEqual(plan['strategy'], 'Prioritize forecast risk')
         self.assertEqual(manager.allocate(requests, 400), {'A': 200, 'B': 200})
@@ -83,6 +83,7 @@ class PlanningTests(unittest.TestCase):
 
     def test_pump_failure_repairs_only_future_allocations(self):
         farm = Farm('shared-shortage', policy='planning')
+        farm.tank = 1000
         first = farm.step()['assessment']['irrigation_plan']
         delivered = farm.used
         past_decisions = list(farm.last)

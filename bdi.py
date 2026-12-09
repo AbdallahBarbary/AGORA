@@ -3,6 +3,9 @@ from dataclasses import dataclass
 
 from agents import MANAGER, ZoneAgent
 from diagnostics import MESSAGE_KIND, send_task
+from crop import water_stress
+from environment import EnvironmentConfig
+from forecast import AirDryingModel
 
 DEFER = 'Defer protective dose'
 
@@ -17,13 +20,26 @@ class Intention:
 class BDIZoneAgent(ZoneAgent):
     """Estimate each plot, keep a goal across steps, and reconsider it with new evidence."""
 
-    def __init__(self, name, agent_config=None, forecaster=None):
+    def __init__(self, name, agent_config=None, forecaster=None, *, environment=None):
         super().__init__(name, agent_config, forecaster)
         self.intentions = {}
+        self.air_model = AirDryingModel(environment or EnvironmentConfig(), self.ac.forecast_window)
 
-    def assess_cell(self, cell, reading, config, *, cycle):
+    def assess_cell(self, cell, reading, config, *, cycle, weather=None):
         previous_water = self.pending.get(cell)
         assessment = self.observe(cell, reading, config)
+        belief_weather = None
+        if weather is not None:
+            horizon = max(1, round(self.ac.forecast_minutes / config.tick_minutes))
+            soil_forecast = assessment['forecast']
+            loss_key = 'extra_loss_per_cycle' if assessment['readings'] >= self.ac.min_trend_readings else 'loss_per_cycle'
+            soil_share = self.air_model.env.soil_evaporation_share
+            stress = soil_share + (1 - soil_share) * water_stress(assessment['level'], config.trigger)
+            adjusted = max(0.0, min(100.0, soil_forecast - horizon * weather[loss_key] * stress))
+            assessment.update(forecast=adjusted, rate=(adjusted - assessment['level']) / horizon,
+                              priority='critical' if min(assessment['level'], adjusted) < config.critical else 'normal')
+            self.predictions[cell] = assessment['level'], assessment['rate']
+            belief_weather = dict(weather, soil_only_forecast=soil_forecast)
         forecast = assessment['forecast']
 
         # Minimize squared moisture deficit plus a linear cost of water. The optimum
@@ -38,7 +54,7 @@ class BDIZoneAgent(ZoneAgent):
             rationale=reason,
             bdi=dict(
                 belief=dict(estimated_moisture=assessment['level'], forecast_moisture=forecast,
-                            readings=assessment['readings'], previous_allocation=prior_litres),
+                            readings=assessment['readings'], previous_allocation=prior_litres, weather=belief_weather),
                 desires=['Reduce forecast moisture stress', 'Conserve shared water'],
                 intention=dict(goal=intention.goal, since=intention.since, review_at=cycle + 1,
                                target=intention.target, transition=transition, reason=reason),
@@ -72,14 +88,15 @@ class BDIZoneAgent(ZoneAgent):
 
     def report_evidence(self, bus, cycle, cells, readings, config, *, air):
         self.read_inbox(bus, config)
-        mine = [cell for cell in cells if cell['zone'] == self.name]
         previous = self.intentions.copy()
-        assessments = [self.assess_cell(cell['id'], readings[cell['id']], config, cycle=cycle) for cell in mine]
+        weather = self.air_model.observe(air)
+        mine, assessments = self.assess_zone(cycle, cells, readings, config, weather=weather)
         status = self.zone_status(mine, {a['cell']: a['level'] for a in assessments}, config)
         urgent = [a for a in assessments if a['priority'] == 'critical']
         drying = [a['cell'] for a in assessments if a['rate'] < 0]
         demand = sum(a['amount'] for a in urgent)
         report = dict(status, urgent_demand=demand, urgent_plots=[a['cell'] for a in urgent],
+                      urgent_deliverable=sum(min(a['amount'], config.plot_budget) for a in urgent),
                       drying_plots=drying, air=air)
         bus.send(cycle, self.name, MANAGER, 'zone-evidence', report,
                  f"{status['dry']} plots estimated dry, {len(drying)} trending down. "
@@ -123,7 +140,7 @@ class BDIZoneAgent(ZoneAgent):
         mine, previous, assessments = draft
         outlook = next(m['body'] for m in bus.receive(self.name) if m['kind'] == 'shared-outlook')
         peers = [r for r in outlook['reports'] if r['zone'] != self.name and r['urgent_demand'] > 0]
-        if peers and outlook['urgent_demand'] >= outlook['tank']:
+        if peers and outlook['urgent_deliverable'] >= outlook['deliverable']:
             for assessment in assessments:
                 if assessment['priority'] == 'normal' and assessment['amount'] > 0:
                     cell = assessment['cell']
@@ -146,11 +163,12 @@ class BDIZoneAgent(ZoneAgent):
         state['shared_evidence'] = dict(
             zones=[r['zone'] for r in peers], urgent_plots=[p for r in peers for p in r['urgent_plots']],
             peer_demand=sum(r['urgent_demand'] for r in peers), tank=outlook['tank'],
+            deliverable=outlook['deliverable'],
         )
         zones = ', '.join(state['shared_evidence']['zones'])
         retained = previous is not None and previous.goal == DEFER
         intention = previous if retained else Intention(DEFER, cycle)
-        reason = (f'{zones} reported urgent water needs. The combined urgent demand can use the available tank, '
+        reason = (f'{zones} reported urgent water needs. They can use this cycle’s delivery capacity, '
                   'and this plot is forecast to stay outside the critical range through the next review.')
         state['intention'] = dict(goal=intention.goal, since=intention.since, review_at=cycle + 1,
                                   target=None, transition='retained' if retained else 'revised', reason=reason)

@@ -3,21 +3,41 @@ import json
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from threading import Lock
-from engine import Farm
+from engine import Config, Farm
+from environment import EnvironmentConfig
 from run_store import RunStore
 
-farm=Farm(); lock=Lock(); root=Path(__file__).parent/'web'
+DEFAULT_POLICY = 'bdi'
+farm=Farm(policy=DEFAULT_POLICY); lock=Lock(); root=Path(__file__).parent/'web'
 run_store=RunStore(Path(__file__).with_name('agora_runs.sqlite3'))
 
 def walkthrough():
     """Capture one reproducible BDI cycle in a farm separate from the live dashboard."""
     example = Farm('shared-shortage', policy='bdi')
     before = {cell['id']: cell['moisture'] for cell in example.cells}
-    return {'before': before, 'after': example.step()}
+    return {'before': before, 'after': example.step(), 'weather_comparison': weather_comparison()}
 
 
-def _send_saved_pdf(handler, snapshot, filename):
-    """Send a PDF for a saved run without changing the current-run report route."""
+def weather_comparison():
+    """Run one controlled comparison, keeping soil, price, and sensor noise fixed."""
+    comparison = []
+    for label, event in (('Typical air', None), ('Hotter, drier air', 'heatwave')):
+        example = Farm(policy='bdi', config=Config(sensor_noise=0, soil_dropout_rate=0),
+                       env=EnvironmentConfig(rain_chance=0))
+        example.tick = 720 // example.config.tick_minutes
+        plot = next(cell for cell in example.cells if cell['id'] == 'E-01')
+        plot['moisture'] = 50.50
+        if event:
+            example.trigger(event)
+        example.step()
+        plan = example.assessments[plot['id']]
+        air = plan['bdi']['belief']['weather']
+        comparison.append(dict(label=label, plot=plot['id'], reading=plan['reading'], forecast=plan['forecast'],
+                               temperature=air['temperature'], humidity=air['humidity'], requested=plan['amount']))
+    return comparison
+
+
+def _send_pdf(handler, snapshot, filename):
     try:
         from report import build_report
         payload=build_report(snapshot)
@@ -45,28 +65,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond({'runs':run_store.list_runs()})
         if self.path=='/api/report.pdf':
             with lock: snapshot=farm.state()
-            try:
-                from report import build_report
-                payload=build_report(snapshot)
-            except ImportError:
-                return self.respond({'error':'PDF export requires the optional dependency. Run: python -m pip install -r requirements.txt'},503)
-            except Exception as e:
-                return self.respond({'error':f'Could not create report: {e}'},500)
             day=1+(snapshot['tick']*snapshot['config']['tick_minutes'])//1440
             filename=f"agora-simulation-report-{snapshot['scenario']}-day-{day}.pdf"
-            self.send_response(200)
-            self.send_header('Content-Type','application/pdf')
-            self.send_header('Content-Disposition',f'attachment; filename="{filename}"')
-            self.send_header('Cache-Control','no-store')
-            self.end_headers(); self.wfile.write(payload); return
+            return _send_pdf(self,snapshot,filename)
         saved_report_prefix='/api/runs/'
         if self.path.startswith(saved_report_prefix) and self.path.endswith('/report.pdf'):
             run_id_text=self.path[len(saved_report_prefix):-len('/report.pdf')]
             if run_id_text.isdigit():
                 run_id=int(run_id_text)
-                run=run_store.get(run_id); snapshot=run_store.get_state(run_id)
-                if not run or not snapshot: return self.respond({'error':'Saved run not found'},404)
-                return _send_saved_pdf(self,snapshot,f"agora-saved-run-{run_id}.pdf")
+                snapshot=run_store.get_state(run_id)
+                if snapshot is None: return self.respond({'error':'Saved run not found'},404)
+                return _send_pdf(self,snapshot,f"agora-saved-run-{run_id}.pdf")
         paths={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}
         if self.path not in paths: return self.respond({'error':'Not found'},404)
         p=root/paths[self.path]; self.send_response(200)
@@ -88,7 +97,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond({'run':saved},201)
             with lock:
                 if self.path=='/api/step': farm.advance(data.get('cycles',1))
-                elif self.path=='/api/reset': farm=Farm(data.get('scenario','healthy'), policy=data.get('policy','baseline'))
+                elif self.path=='/api/reset':
+                    farm = Farm(data.get('scenario', 'healthy'), policy=data.get('policy', DEFAULT_POLICY),
+                                pricing=data.get('pricing'))
                 elif self.path=='/api/refill': farm.refill(_litres(data.get('litres')))
                 elif self.path=='/api/event': farm.trigger(data.get('type'),data.get('cell'))
                 else: return self.respond({'error':'Not found'},404)
