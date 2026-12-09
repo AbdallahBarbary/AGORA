@@ -30,6 +30,8 @@ class AgentConfig:
     part_fraction: float = .5       # ASSUMPTION: share of the gap in the "part of the gap" option
     # --- Manager's scarcity signal ---
     comfortable_tank: float = 30_000   # ASSUMPTION: litres; a full tank (Config.tank_capacity_litres) counts as plentiful
+    delivery_horizon_cycles: int = 8   # ASSUMPTION: 4 h; the pump is fully scarce when the farm's deficit to the
+                                       # stress line would take this long to deliver
     # --- Problem scope and urgency: ASSUMPTION (project design) ---
     stressed_share: float = .25     # a zone is stressed when MORE than this share of its cells (> 4 of 16)
                                     # is estimated below the trigger
@@ -163,20 +165,29 @@ class ManagerAgent:
 
     def __init__(self, agent_config=None):
         self.ac = agent_config or AgentConfig()
+        self.delivery_scarcity = 0.0   # from the zones' last evidence reports; stays 0 for the baseline policy
 
     def announce(self, bus, cycle, tank, *, projection=None):
-        """Broadcast the tank level and the water price multiplier zones should weigh this cycle."""
+        """Broadcast the tank level and the water price multiplier zones should weigh this cycle.
+        Water is scarce when the tank is low or when the zones' combined deficit exceeds what the
+        pump can deliver soon, whichever is greater."""
         scarcity = level_scarcity(tank, self.ac.comfortable_tank)
         price = 1 + self.ac.scarcity_price * scarcity
-        signal = dict(tank=tank, scarcity=scarcity, price=price, reason='current-level')
+        signal = dict(tank=tank, scarcity=scarcity, price=price, reason='current-level',
+                      delivery_scarcity=self.delivery_scarcity)
         if projection is not None:
             price, reason = forecast_price(tank, projection, self.ac.comfortable_tank, self.ac.scarcity_price)
             signal.update(price=price, reason=reason, projection=asdict(projection))
+        delivery_price = 1 + self.ac.scarcity_price * self.delivery_scarcity
+        if self.delivery_scarcity > 1e-8 and delivery_price > price + 1e-8:
+            price = delivery_price
+            signal.update(price=price, scarcity=max(scarcity, self.delivery_scarcity), reason='delivery-limit')
         descriptions = {
             'current-level': 'Price uses the current tank level.',
             'shortfall': 'The next 24 hours are projected to have unmet demand.',
             'overflow': 'Overflow is projected with no sustained drop in reserves.',
             'projected-reserve': 'Price takes the lowest projected tank balance into account.',
+            'delivery-limit': 'The zones need more water than the pump can deliver in the next few hours.',
         }
         bus.send(cycle, MANAGER, 'all', 'tank-status', signal,
                  f"Tank {tank:,.0f} L. Water price ×{price:.2f}. {descriptions[signal['reason']]}")
@@ -185,6 +196,10 @@ class ManagerAgent:
     def collect_outlook(self, bus, tank, observed_inflow, scheduled_inflow, *, deliverable):
         """Combine the current zone reports before receiving final proposals."""
         reports = [m['body'] for m in bus.receive(MANAGER) if m['kind'] == 'zone-evidence']
+        deficit = sum(r.get('deficit', 0.0) for r in reports)
+        capacity = deliverable * self.ac.delivery_horizon_cycles
+        # Used in the next announcement: the price is set before this cycle's reports arrive.
+        self.delivery_scarcity = min(1.0, deficit / capacity) if capacity > 1e-8 else (1.0 if deficit else 0.0)
         scope = self.assess(reports)
         affected = scope['stressed']
         drying_zones = [r['zone'] for r in reports if r['drying_plots']]

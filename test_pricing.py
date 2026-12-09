@@ -39,11 +39,23 @@ class ForecastPricingTests(unittest.TestCase):
 
         self.assertEqual(current.water_price['price'], 1)
         self.assertEqual(forecast.water_price['price'], 0)
-        self.assertEqual(current.assessments['N-01']['amount'], 0)
         plan = forecast.assessments['N-01']
         self.assertEqual(plan['forecast'], current.assessments['N-01']['forecast'])
-        self.assertAlmostEqual(plan['amount'], (config.trigger - plan['forecast']) * config.litres_per_point)
+        # Both prices mean plentiful water, so the plot below the stress line is refilled to field capacity.
+        room = min(config.target - plan['forecast'], config.target - plan['level'])   # capped by room in the soil
+        self.assertAlmostEqual(plan['amount'], room * config.litres_per_point)
         self.assertTrue(all(agent.price == 0 for agent in forecast.agents))
+        self.assertTrue(all(agent.price == 1 for agent in current.agents))
+
+    def test_pump_bottleneck_raises_price_with_a_full_tank(self):
+        farm = Farm('shared-shortage', policy='bdi')
+        farm.step()   # zones report a deficit far beyond what the pump can deliver in a few hours
+        farm.step()
+        signal = farm.water_price
+        self.assertEqual(signal['reason'], 'delivery-limit')
+        self.assertAlmostEqual(signal['price'], 1 + 2 * signal['delivery_scarcity'])
+        self.assertGreater(signal['price'], 1 + 2 * (1 - signal['tank'] / 30_000))
+        self.assertFalse(Farm('shared-shortage', policy='baseline').step()['water_price'].get('delivery_scarcity'))
 
     def test_heat_raises_price_before_a_full_tank_drains(self):
         farm = Farm('healthy', policy='planning', pricing='forecast')

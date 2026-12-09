@@ -30,18 +30,20 @@ class BDIFarmTests(unittest.TestCase):
         self.assertEqual(second['belief']['previous_allocation'], 0)
 
     def test_farm_feedback_can_complete_an_intention(self):
-        farm = self.farm()
+        # A pump and emitter large enough to refill the plot to field capacity in one step.
+        farm = self.farm(delivery_litres_per_hour=60_000, emitter_mm_per_hour=200)
         plot = next(cell for cell in farm.cells if cell['id'] == 'N-01')
         plot['moisture'] = 49
         for cell in farm.cells:
             if cell is not plot:
                 cell['moisture'] = 80
         farm.step()
-        self.assertAlmostEqual(farm.used, 112)
+        refill = (farm.config.target - 49) * farm.config.litres_per_point   # plentiful water: refill to full
+        self.assertAlmostEqual(farm.used, refill)
 
         farm.step()
         assessment = farm.assessments['N-01']
-        self.assertAlmostEqual(assessment['bdi']['belief']['previous_allocation'], 112)
+        self.assertAlmostEqual(assessment['bdi']['belief']['previous_allocation'], refill)
         self.assertEqual(assessment['bdi']['intention']['transition'], 'completed')
         self.assertEqual(assessment['option'], 'wait')
 
@@ -52,17 +54,22 @@ class BDIFarmTests(unittest.TestCase):
         self.assertNotIn('bdi', farm.assessments['N-01'])
 
     def test_scarcity_can_revise_an_unfinished_intention(self):
-        farm = self.farm(delivery_litres_per_hour=60_000, emitter_mm_per_hour=60)
+        farm = self.farm(emitter_mm_per_hour=60)   # the shared pump, not the emitter, limits one step's dose
         farm.trigger('pump')
+        plot = next(cell for cell in farm.cells if cell['id'] == 'N-01')
         for cell in farm.cells:
-            cell['moisture'] = 42
-        farm.step()
-        self.assertAlmostEqual(farm.tank, 0)
-        self.assertEqual(farm.assessments['N-01']['bdi']['intention']['goal'], 'Protect soil moisture')
+            cell['moisture'] = 55 if cell is plot else 80
+        farm.step()   # plentiful water: the goal is field capacity, but one step's delivery falls short
+        intention = farm.assessments['N-01']['bdi']['intention']
+        self.assertEqual(intention['goal'], 'Protect soil moisture')
+        self.assertEqual(intention['target'], farm.config.target)
+        self.assertTrue(farm.config.trigger < plot['moisture'] < farm.config.target)
 
+        farm.tank = 0   # water becomes scarce before the goal is reached
         farm.step()
         assessment = farm.assessments['N-01']
-        self.assertLess(assessment['forecast'], 50)
+        self.assertEqual(farm.water_price['price'], 3)
+        self.assertGreater(assessment['forecast'], farm.config.trigger)
         self.assertEqual(assessment['bdi']['intention']['transition'], 'revised')
         self.assertEqual(assessment['option'], 'wait')
 
@@ -121,7 +128,7 @@ class BDIFarmTests(unittest.TestCase):
         hot.trigger('heatwave')
         for farm in (typical, hot):
             farm.tick = 720 // farm.config.tick_minutes
-            farm.cells[0]['moisture'] = 50.50
+            farm.cells[0]['moisture'] = 60.60   # just above the stress line: only the hot forecast drops below it
             farm.step()
         cool_plan, warm_plan = [farm.assessments['N-01'] for farm in (typical, hot)]
         self.assertEqual(cool_plan['reading'], warm_plan['reading'])

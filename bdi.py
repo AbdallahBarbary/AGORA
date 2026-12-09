@@ -42,10 +42,14 @@ class BDIZoneAgent(ZoneAgent):
             belief_weather = dict(weather, soil_only_forecast=soil_forecast)
         forecast = assessment['forecast']
 
-        # Minimize squared moisture deficit plus a linear cost of water. The optimum
-        # changes smoothly with the price. The estimated room in the soil limits the dose.
-        target = max(0.0, min(config.target, config.trigger - 50 * self.ac.cost_weight * self.price))
-        points = max(0.0, min(target - forecast, config.target - assessment['level']))
+        # Refill band: water only when the forecast falls below the stress line, then refill
+        # to a depth set by the water price: field capacity when water is plentiful (or would
+        # overflow), down to the stress line when it is scarce. The estimated room in the soil
+        # limits the dose.
+        scarcity = min(1.0, max(0.0, (self.price - 1) / self.ac.scarcity_price))
+        target = config.trigger + (config.target - config.trigger) * (1 - scarcity)
+        points = (max(0.0, min(target - forecast, config.target - assessment['level']))
+                  if forecast < config.trigger else 0.0)
         intention, transition, reason = self.deliberate(cell, cycle, forecast, target, points)
         amount = points * config.litres_per_point
         prior_litres = None if previous_water is None else previous_water * config.litres_per_point
@@ -95,7 +99,10 @@ class BDIZoneAgent(ZoneAgent):
         urgent = [a for a in assessments if a['priority'] == 'critical']
         drying = [a['cell'] for a in assessments if a['rate'] < 0]
         demand = sum(a['amount'] for a in urgent)
-        report = dict(status, urgent_demand=demand, urgent_plots=[a['cell'] for a in urgent],
+        # Litres needed to lift every plot estimated below the stress line back to it. It does
+        # not depend on the price, so the Manager can use it to set the price without feedback.
+        deficit = sum(max(0.0, config.trigger - a['level']) for a in assessments) * config.litres_per_point
+        report = dict(status, urgent_demand=demand, urgent_plots=[a['cell'] for a in urgent], deficit=deficit,
                       urgent_deliverable=sum(min(a['amount'], config.plot_budget) for a in urgent),
                       drying_plots=drying, air=air)
         bus.send(cycle, self.name, MANAGER, 'zone-evidence', report,
