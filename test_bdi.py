@@ -47,6 +47,25 @@ class BDIFarmTests(unittest.TestCase):
         self.assertEqual(assessment['bdi']['intention']['transition'], 'completed')
         self.assertEqual(assessment['option'], 'wait')
 
+    def test_refill_continues_above_the_trigger_with_the_real_emitter(self):
+        # The real 3 mm/h emitter adds only ~1.3 points a step, so a refill takes many steps.
+        # The intention must keep watering above the trigger instead of stopping just past it.
+        farm = self.farm()
+        plot = next(cell for cell in farm.cells if cell['id'] == 'N-01')
+        for cell in farm.cells:
+            cell['moisture'] = 55 if cell is plot else 80
+        crossed_trigger = False
+        for _ in range(20):
+            farm.tank = farm.config.tank_capacity_litres   # water stays cheap throughout
+            farm.step()
+            if plot['moisture'] > farm.config.trigger + 2:
+                crossed_trigger = True
+                self.assertEqual(farm.assessments['N-01']['bdi']['intention']['goal'], 'Protect soil moisture')
+            if plot['moisture'] > 70:
+                break
+        self.assertTrue(crossed_trigger)
+        self.assertGreater(plot['moisture'], 70)
+
     def test_baseline_does_not_expose_bdi_intentions(self):
         farm = self.farm('baseline')
         farm.step()

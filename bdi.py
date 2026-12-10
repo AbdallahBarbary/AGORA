@@ -48,8 +48,13 @@ class BDIZoneAgent(ZoneAgent):
         # limits the dose.
         scarcity = min(1.0, max(0.0, (self.price - 1) / self.ac.scarcity_price))
         target = config.trigger + (config.target - config.trigger) * (1 - scarcity)
+        # Keep an unfinished refill going until its goal is reached, even above the trigger:
+        # the emitter adds only ~1.3 points a cycle, so a refill takes many cycles.
+        previous = self.intentions.get(cell)
+        refilling = (previous is not None and previous.goal == 'Protect soil moisture'
+                     and forecast < min(previous.target, target))
         points = (max(0.0, min(target - forecast, config.target - assessment['level']))
-                  if forecast < config.trigger else 0.0)
+                  if forecast < config.trigger or refilling else 0.0)
         intention, transition, reason = self.deliberate(cell, cycle, forecast, target, points)
         amount = points * config.litres_per_point
         prior_litres = None if previous_water is None else previous_water * config.litres_per_point
