@@ -305,3 +305,20 @@ td.cell-id{font-family:'IBM Plex Mono',ui-monospace,monospace;font-weight:500}
   .plot .pid{font-size:9px}
   .plot .pct{font-size:12px}
 }
+
+/* Crop identity stays visible beside the field it explains. */
+.crop-name { display:block; color:var(--soft); font-size:12px; font-weight:500; margin-top:3px; }
+.crop-profile { color:var(--soft); font-size:11px; line-height:1.6; margin:0 0 10px; }
+#crop-math p { margin-top:8px; color:var(--soft); }
+#crop-math a { color:var(--water-text); }
+.decision-table { min-width:980px; }
+.decision-table caption { text-align:left; padding:0 0 10px; }
+.decision-reason { min-width:240px; max-width:360px; white-space:normal; }
+#negotiation, #outcomes { display:grid; gap:12px; }
+#negotiation { margin-top:12px; }
+.negotiation-list { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 24px; padding:0; margin:0; list-style:none; }
+.negotiation-list li { border-top:1px solid var(--border); padding-top:12px; }
+.negotiation-list p { margin-top:5px; }
+.outcome-alert { padding:12px; border-left:3px solid var(--crit); background:var(--crit-bg); color:var(--crit); }
+.plot-link { border:0; background:none; color:var(--water-text); padding:6px 0; text-decoration:underline; }
+@media(max-width:650px) { .negotiation-list { grid-template-columns:1fr; } }

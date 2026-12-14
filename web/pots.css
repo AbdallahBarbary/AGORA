@@ -1,0 +1,36 @@
+body{font-size:15px}
+.wrap{max-width:1150px}
+#mode{margin-left:auto;border-radius:20px;background:var(--need-bg);color:var(--need);padding:5px 12px}
+#mode.live{background:var(--ok-bg);color:var(--ok)}
+a{color:var(--water-text)}
+h1{font-size:28px;margin:0 0 5px}
+h2{font-size:18px}
+#pots{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+#pots h2 span{display:block;font-size:12px;color:var(--soft);font-weight:400}
+#pots .value{font-size:28px;letter-spacing:-.8px}
+#pots .metrics{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.metrics strong{font-weight:500;font-size:17px}
+.metrics small{display:block;color:var(--soft)}
+#pots .bar{position:relative;height:7px;background:var(--control);border-radius:4px}
+.bar span{display:block;background:var(--water-text);height:100%;border-radius:4px}
+.bar i{position:absolute;background:var(--need);top:-3px;height:13px;width:2px}
+.card[data-first="true"]{border-color:var(--water-text)}
+#pots .ctl-row{align-items:flex-end}
+#pots p,#manager-pots details{font-size:13px;color:var(--soft)}
+#manager-pots{gap:10px}
+#priority{margin-right:auto;color:var(--water-text)}
+#stop{color:var(--crit);border-color:var(--crit)}
+#feedback:empty,.observation:empty{display:none}
+#feedback{color:var(--need)}
+input:not([type=file]),select{background:var(--sunk);border:1px solid var(--control);border-radius:6px;padding:7px 9px;max-width:100%}
+input[type=number]{width:110px}
+#budget{width:75px}
+#pots label{font-size:13px;color:var(--soft)}
+#pots input{display:block;margin-top:4px;color:var(--text)}
+button:disabled{opacity:.45;cursor:default}
+#pots details{border-top:1px solid var(--border);padding-top:10px}
+details p{margin:10px 0}
+#vision{display:grid;gap:10px}
+#vision video,#vision canvas{max-width:100%}
+summary{font-size:14px}
+@media(max-width:740px){#pots{grid-template-columns:100%}.wrap{padding-left:12px;padding-right:12px}.topbar-in{gap:8px}.card{padding:14px}.metrics strong{font-size:15px}.ctl-row{gap:7px}#mode{font-size:12px}}

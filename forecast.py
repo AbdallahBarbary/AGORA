@@ -57,6 +57,12 @@ class AirDryingModel:
         humidity_effect = self.env.drying_per_humidity_point * (air['expected_humidity'] - air['humidity'])
         factor = max(self.env.min_drying_factor, 1 + heat_effect + humidity_effect)
         loss = self.env.base_drying_rate * factor * air.get('demand_factor', 1.0)
+        if 'expected_loss' in air:
+            # Use only the local sensor deviation from the shared air reference.
+            deviation = air['temperature'] - air['reference_air_temp']
+            humidity_effect = self.env.drying_per_humidity_point * (air['reference_air_rh'] - air['humidity'])
+            local_factor = max(self.env.min_drying_factor, 1 + self.env.drying_per_degree * deviation + humidity_effect)
+            loss = air['expected_loss'] * local_factor
         # The trend already reflects past weather. Only adjust its future slope
         # by the difference from the weather observed during those intervals.
         past_loss = mean(self.recent) if self.recent else loss

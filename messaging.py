@@ -46,7 +46,11 @@ class MessageBus:
         self.feed.insert(0, entry)
         del self.feed[self.keep:]
 
-    def receive(self, name):
-        """Hand over, and clear, everything waiting for `name` (oldest first)."""
+    def receive(self, name, kind=None):
+        """Receive all messages, or one kind while preserving unrelated work."""
+        if kind is not None:
+            messages = [m for m in self.inboxes[name] if m['kind'] == kind]
+            self.inboxes[name] = [m for m in self.inboxes[name] if m['kind'] != kind]
+            return messages
         messages, self.inboxes[name] = self.inboxes[name], []
         return messages

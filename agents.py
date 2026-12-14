@@ -8,6 +8,10 @@ cell's available water, so decisions don't depend on how many litres a point is.
 from dataclasses import asdict, dataclass
 from forecast import TrendForecaster
 from pricing import forecast_price, level_scarcity
+from crop_profiles import proposal_needs
+from math import ceil
+from outcomes import OutcomeMonitor
+from negotiation import KIND as NEGOTIATION, opening_offer, respond, send as send_negotiation
 
 MANAGER = 'Manager'
 OPTIONS = {'wait': 'Wait', 'part': 'Part of the gap', 'full': 'Full gap', 'protect': 'Protective dose'}
@@ -42,14 +46,17 @@ class AgentConfig:
 class ZoneAgent:
     """Watches one zone: forecasts each cell, scores its options, recommends to the Manager."""
 
-    def __init__(self, name, agent_config=None, forecaster=None):
+    def __init__(self, name, agent_config=None, forecaster=None, *, crop_name='Tomato'):
         self.name = name
+        self.crop_name = crop_name
         self.ac = agent_config or AgentConfig()
         self.forecaster = forecaster or TrendForecaster(self.ac.min_trend_readings)   # any Forecaster
         self.memory = {}         # cell id -> [(reading, irrigation points since previous reading)]
         self.predictions = {}    # cell id -> estimated level and trend before new observations
         self.pending = {}        # cell id -> approved points not yet seen in a reading
         self.price = 1.0         # water price multiplier from the Manager's latest broadcast
+        self.outcome_monitor = OutcomeMonitor()
+        self.latest_assessments = {}
 
     def act(self, bus, cycle, cells, readings, config):
         """One cycle: read the inbox, assess every cell, send recommendations and a zone status.
@@ -63,19 +70,54 @@ class ZoneAgent:
         mine = [cell for cell in cells if cell['zone'] == self.name]
         assessments = [self.assess_cell(cell['id'], readings[cell['id']], config, cycle=cycle, **context)
                        for cell in mine]
+        for assessment in assessments:
+            outcome = self.outcome_monitor.results.get(assessment['cell'])
+            if outcome:
+                assessment['outcome'] = dict(outcome, checked_at=cycle)
+                if outcome['investigation'] and assessment['amount'] > 0:
+                    assessment['original_amount'] = assessment['amount']
+                    assessment['amount'] = min(assessment['amount'], config.plot_budget * .25)
+                    assessment['response_check'] = True
+                    reason = 'Repeated irrigation-response shortfalls: use a small test dose and inspect the emitter, probe, and drying conditions.'
+                    assessment['rationale'] += ' ' + reason
+                    if 'bdi' in assessment:
+                        assessment['bdi']['intention']['reason'] += ' ' + reason
+            assessment.update(crop=self.crop_name, **proposal_needs(assessment, config))
+        self.latest_assessments = {a['cell']: a for a in assessments}
         return mine, assessments
 
     def publish_recommendations(self, bus, cycle, mine, assessments, config):
         recommendations = [a for a in assessments if a['option'] != 'wait']
         for r in recommendations:
             bus.send(cycle, self.name, MANAGER, 'recommendation', r,
-                     f"{r['cell']}: {OPTIONS[r['option']].lower()}, {r['amount']:,.0f} L ({r['priority']}). "
-                     f"Forecast {r['forecast']:.1f}% in 1 h.", topic=r['cell'], signature=r['option'])   # repeats fold in the feed
+                     f"{r['cell']} ({self.crop_name}): {OPTIONS[r['option']].lower()}, {r['amount']:,.0f} L ({r['priority']}). "
+                     f"Forecast {r['forecast']:.1f}% in 1 h; stress line {config.trigger:g}%. "
+                     f"Protective need {r.get('minimum_dose', 0):,.0f} L.", topic=r['cell'], signature=r['option'])
         levels = {a['cell']: a['level'] for a in assessments}
         status = self.zone_status(mine, levels, config, len(recommendations))
         bus.send(cycle, self.name, MANAGER, 'zone-status', status,
                  f"{status['cells']} cells checked, {status['dry']} estimated below {config.trigger:g}%"
                  f"{' (stressed)' if status['stressed'] else ''}. {len(recommendations)} recommendations.")
+        checks = [a['outcome'] for a in assessments if a.get('outcome', {}).get('status') in ('suspect', 'investigate', 'recovered')]
+        if checks:
+            bus.send(cycle, self.name, MANAGER, 'irrigation-outcome', dict(zone=self.name, checks=checks),
+                     f"{self.name}: {len(checks)} irrigation response checks need review. "
+                     'Moisture evidence alone does not identify a cause.', signature=tuple((c['cell'], c['status']) for c in checks))
+
+    def respond_to_offer(self, bus, cycle, config):
+        for message in bus.receive(self.name, NEGOTIATION):
+            body = message['body']
+            if body['phase'] != 'offer':
+                continue
+            requests = [self.latest_assessments[cell] for cell in body['offers'] if cell in self.latest_assessments]
+            replies = respond(requests, body['offers'], config, body['peer_shortfall'])
+            for reply in replies:
+                reply['review_at'] = cycle + 1
+                self.latest_assessments[reply['cell']]['negotiation'] = reply
+            counts = {action: sum(r['action'] == action for r in replies) for action in ('accept', 'counter', 'defer')}
+            send_negotiation(bus, cycle, self.name, MANAGER, body['conversation'], 'response',
+                             f"{self.name}: accept {counts['accept']}, counter {counts['counter']}, defer {counts['defer']} plot offers. "
+                             'Deferred requests return next cycle; future water is not reserved.', replies=replies)
 
     def read_inbox(self, bus, config):
         """Take in the Manager's tank broadcast and last cycle's decisions."""
@@ -89,6 +131,8 @@ class ZoneAgent:
         """Update the reading history and return the current and projected moisture."""
         history = self.memory.setdefault(cell, [])
         irrigation_since_reading = self.pending.pop(cell, 0.0)
+        prior_rate = self.predictions.get(cell, (0.0, 0.0))[1]
+        self.outcome_monitor.check(cell, reading, irrigation_since_reading, prior_rate, config.sensor_noise)
         if reading is None:
             level, rate = self.predictions.get(cell, (config.trigger, 0.0))
             substitute = max(0.0, min(100.0, level + rate + irrigation_since_reading))
@@ -156,7 +200,7 @@ class ZoneAgent:
     def zone_status(self, cells, levels, config, recommendations=0):
         """Stressed flag: more than a quarter of the zone's cells are estimated below the trigger."""
         dry = sum(levels[c['id']] < config.trigger for c in cells)
-        return dict(zone=self.name, cells=len(cells), dry=dry, stressed=dry > len(cells) * self.ac.stressed_share,
+        return dict(zone=self.name, crop=self.crop_name, trigger=config.trigger, cells=len(cells), dry=dry, stressed=dry > len(cells) * self.ac.stressed_share,
                     recommendations=recommendations)
 
 
@@ -165,6 +209,8 @@ class ManagerAgent:
 
     def __init__(self, agent_config=None):
         self.ac = agent_config or AgentConfig()
+        self.wait_cycles = {}
+        self.stress_history = {}
         self.delivery_scarcity = 0.0   # from the zones' last evidence reports; stays 0 for the baseline policy
 
     def announce(self, bus, cycle, tank, *, projection=None):
@@ -227,11 +273,17 @@ class ManagerAgent:
             message += ' Findings: ' + '; '.join(finding['label'] for finding in findings) + '.'
         bus.send(cycle, MANAGER, 'all', 'shared-outlook', outlook, message)
 
-    def review(self, bus, cycle, tank, *, planner=None, inflow=0.0, config=None):
+    def review(self, bus, cycle, tank, *, planner=None, inflow=0.0, config=None, negotiate=None):
         """Read this cycle's recommendations and zone statuses, decide each one, reply to each zone."""
         inbox = bus.receive(MANAGER)
         recommendations = [m['body'] for m in inbox if m['kind'] == 'recommendation']
+        for request in recommendations:
+            request['deferred_cycles'] = self.wait_cycles.get(request['cell'], 0)
+            request['accumulated_stress'] = self.stress_history.get(request['cell'], 0.0)
         statuses = [m['body'] for m in inbox if m['kind'] == 'zone-status']
+        negotiation = None
+        if negotiate is not None and recommendations:
+            negotiation = self.negotiate(bus, cycle, recommendations, tank, config, negotiate)
         summary = None
         if planner is None:
             allocations = self.allocate(recommendations, tank, config)
@@ -259,14 +311,71 @@ class ManagerAgent:
                     elif pump_limited:
                         decision['reason'] = 'The shared pump reached its delivery limit for the cycle.'
         for d in decisions:
+            cell = d['cell']
+            self.wait_cycles[cell] = self.wait_cycles.get(cell, 0) + 1 if d['allocated'] < min(d['amount'], d.get('minimum_dose', d['amount'])) - 1e-8 else 0
+            self.stress_history[cell] = self.stress_history.get(cell, 0.0) + d.get('stress', 0.0)
+            if 'minimum_dose' in d:
+                deadline = d['deadline_cycles']
+                timing = 'already at its stress line' if deadline == 0 else ('no falling trend' if deadline is None else f'estimated stress in {deadline * config.tick_minutes / 60:.1f} h')
+                rule = ('Severe crop stress: protective water first.' if d['priority'] == 'critical' else
+                        'Protective need ranked by deadline and stress reduction per litre.' if d['minimum_dose'] > 0 else
+                        'Optional refill after protective needs.')
+                d['reason'] = (f"{d['crop']}: {timing}; protection {d['minimum_dose']:,.0f} L. {rule} "
+                               f"Authorized {d['allocated']:,.0f} L. " +
+                               ('The tank is empty.' if tank <= 1e-8 else
+                                'Plot delivery limit reached.' if config and d['allocated'] >= config.plot_budget - 1e-8 else
+                                'Available delivery went to higher-ranked needs.' if d['allocated'] < d['amount'] - 1e-8 else 'Request covered.'))
+            if d.get('negotiation_action'):
+                d['reason'] += f" Negotiation response: {d['negotiation_action']}; reconsider unmet needs next cycle."
             bus.send(cycle, MANAGER, d['zone'], 'decision', d,
                      f"{d['cell']}: {d['status']} {d['allocated']:,.0f} of {d['amount']:,.0f} L. {d['reason']}",
-                     topic=d['cell'], signature=(d['status'], d['reason']))   # repeats fold in the feed
+                     topic=d['cell'], signature=(d['status'], d['priority'], bool(d.get('minimum_dose'))) if 'minimum_dose' in d else (d['status'], d['reason']))   # repeats fold in the feed
         assessment = dict(self.assess(statuses), shortage=self.explain_shortage(
             recommendations, {d['cell']: d['allocated'] for d in decisions}, tank, config))
+        if any('minimum_dose' in r for r in recommendations):
+            assessment['allocation_policy'] = ('Protect severe stress first; then approaching crop stress by deadline and benefit per litre. '
+                                               'Previous deferrals break close ties. Optional refills use remaining capacity. No crop has a fixed rank.')
+        if negotiation is not None:
+            for row in negotiation['plots']:
+                row['allocated'] = allocations.get(row['cell'], 0.0)
+                row['change'] = row['allocated'] - row['offered']
+                row['minimum_met'] = row['allocated'] + 1e-8 >= row['minimum']
+            for zone in {r['zone'] for r in recommendations}:
+                rows = [r for r in negotiation['plots'] if r['zone'] == zone]
+                send_negotiation(bus, cycle, MANAGER, zone, negotiation['conversation'], 'confirm',
+                                 f"Confirmed {sum(r['allocated'] for r in rows):,.0f} L for {zone} this cycle. "
+                                 'This replaces the provisional offer; unmet needs are reconsidered next cycle.', plots=rows)
+            assessment['negotiation'] = negotiation
         if summary is not None:
             assessment['irrigation_plan'] = summary
         return dict(decisions=decisions, allocations=allocations, assessment=assessment)
+
+    def negotiate(self, bus, cycle, requests, tank, config, ask_zones):
+        offers = opening_offer(requests, tank, config)
+        conversation = f'water-{cycle}'
+        deficits = {r['cell']: max(0.0, min(r['minimum_dose'], r['amount'], config.plot_budget) - offers[r['cell']]) for r in requests}
+        for zone in dict.fromkeys(r['zone'] for r in requests):
+            mine = [r for r in requests if r['zone'] == zone]
+            peer_shortfall = sum(deficits[r['cell']] for r in requests if r['zone'] != zone)
+            send_negotiation(bus, cycle, MANAGER, zone, conversation, 'offer',
+                             f"Provisional offer to {zone}: {sum(offers[r['cell']] for r in mine):,.0f} L. "
+                             'Accept, counter with a protective need, or defer an optional refill.',
+                             offers={r['cell']: offers[r['cell']] for r in mine}, peer_shortfall=peer_shortfall)
+        ask_zones()
+        by_cell = {r['cell']: r for r in requests}
+        rows = []
+        for message in bus.receive(MANAGER, NEGOTIATION):
+            if message['body']['conversation'] != conversation or message['body']['phase'] != 'response':
+                continue
+            for reply in message['body']['replies']:
+                request = by_cell.get(reply['cell'])
+                if request is None or request['zone'] != message['sender']:
+                    continue
+                request['current_cap'] = max(0.0, min(reply['current_cap'], request['amount'], config.plot_budget))
+                request['negotiation_action'] = reply['action']
+                rows.append(dict(reply, zone=request['zone'], crop=request['crop'], desired=request['amount']))
+        return dict(conversation=conversation, cycle=cycle, plots=rows,
+                    rule='One offer and response round. Confirmations alone authorize watering; next-cycle review is not a reservation.')
 
     def decide(self, rec, allocated, tank):
         """Label one recommendation approved, adjusted or rejected, with the Manager's reason."""
@@ -296,6 +405,8 @@ class ManagerAgent:
         return dict(level=level, stressed=stressed, message=message)
 
     def allocate(self, requests, tank, config=None):
+        if requests and all('minimum_dose' in r for r in requests):
+            return self.allocate_crop_needs(requests, tank, config)
         allocations = {r['cell']: 0.0 for r in requests}
         remaining = min(tank, config.pump_budget) if config else tank
         plot_limit = config.plot_budget if config else float('inf')
@@ -305,6 +416,50 @@ class ManagerAgent:
             ratio = min(1, remaining/total) if total else 0
             for r in group: allocations[r['cell']] = min(plot_limit, r['amount'])*ratio
             remaining = max(0, remaining-total*ratio)
+        return allocations
+
+    def allocate_crop_needs(self, requests, tank, config):
+        """Water health needs first, within both pump and emitter limits.
+
+        Severe needs share capacity by normalized stress and achievable relief
+        per litre, with capped shares redistributed. Other protection is ordered
+        by deadline, marginal relief of squared normalized stress, then waiting.
+        This is a transparent heuristic, not a globally optimal yield model.
+        """
+        allocations = {r['cell']: 0.0 for r in requests}
+        remaining = max(0.0, min(tank, config.pump_budget) if config else tank)
+        limit = config.plot_budget if config else float('inf')
+        cap = {r['cell']: min(limit, r.get('current_cap', limit), max(0.0, r['amount'])) for r in requests}
+        protection = {r['cell']: min(cap[r['cell']], max(0.0, r['minimum_dose'])) for r in requests}
+
+        severe = [r for r in requests if r['priority'] == 'critical' and protection[r['cell']] > 1e-8]
+        while severe and remaining > 1e-8:
+            weights = {r['cell']: max(1e-9, r['stress']) / (r['trigger'] * r['litres_per_point']) for r in severe}
+            total = sum(weights.values())
+            spent = 0.0
+            for r in severe:
+                cell = r['cell']
+                dose = min(protection[cell] - allocations[cell], remaining * weights[cell] / total)
+                allocations[cell] += dose
+                spent += dose
+            remaining = max(0.0, remaining - spent)
+            severe = [r for r in severe if allocations[r['cell']] < protection[r['cell']] - 1e-8]
+
+        def rank(r):
+            deadline = r['deadline_cycles']
+            deadline = ceil(deadline) if deadline is not None else float('inf')
+            benefit = max(r['stress'], 1e-6) / (r['trigger'] * r['litres_per_point'])
+            # Rounded benefit only groups nearly equal requests for fairness.
+            return (deadline, -round(benefit, 5), -r.get('deferred_cycles', 0),
+                    -r.get('accumulated_stress', 0), r['cell'])
+
+        ordered = sorted(requests, key=rank)
+        for targets in (protection, cap):
+            for r in ordered:
+                cell = r['cell']
+                dose = min(remaining, max(0.0, targets[cell] - allocations[cell]))
+                allocations[cell] += dose
+                remaining = max(0.0, remaining - dose)
         return allocations
 
     def explain_shortage(self, requests, allocations, available, config=None):

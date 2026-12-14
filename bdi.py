@@ -20,8 +20,8 @@ class Intention:
 class BDIZoneAgent(ZoneAgent):
     """Estimate each plot, keep a goal across steps, and reconsider it with new evidence."""
 
-    def __init__(self, name, agent_config=None, forecaster=None, *, environment=None):
-        super().__init__(name, agent_config, forecaster)
+    def __init__(self, name, agent_config=None, forecaster=None, *, environment=None, crop_name='Tomato'):
+        super().__init__(name, agent_config, forecaster, crop_name=crop_name)
         self.intentions = {}
         self.air_model = AirDryingModel(environment or EnvironmentConfig(), self.ac.forecast_window)
 
@@ -33,7 +33,7 @@ class BDIZoneAgent(ZoneAgent):
             horizon = max(1, round(self.ac.forecast_minutes / config.tick_minutes))
             soil_forecast = assessment['forecast']
             loss_key = 'extra_loss_per_cycle' if assessment['readings'] >= self.ac.min_trend_readings else 'loss_per_cycle'
-            soil_share = self.air_model.env.soil_evaporation_share
+            soil_share = 0.0 if weather.get('single_kc') else self.air_model.env.soil_evaporation_share
             stress = soil_share + (1 - soil_share) * water_stress(assessment['level'], config.trigger)
             adjusted = max(0.0, min(100.0, soil_forecast - horizon * weather[loss_key] * stress))
             assessment.update(forecast=adjusted, rate=(adjusted - assessment['level']) / horizon,
@@ -60,13 +60,14 @@ class BDIZoneAgent(ZoneAgent):
         prior_litres = None if previous_water is None else previous_water * config.litres_per_point
         assessment.update(
             option='protect' if amount else 'wait', amount=amount, warming_up=False,
-            rationale=reason,
+            rationale=f'{self.crop_name}: stress line {config.trigger:g}%. {reason}',
             bdi=dict(
                 belief=dict(estimated_moisture=assessment['level'], forecast_moisture=forecast,
                             readings=assessment['readings'], previous_allocation=prior_litres, weather=belief_weather),
                 desires=['Reduce forecast moisture stress', 'Conserve shared water'],
                 intention=dict(goal=intention.goal, since=intention.since, review_at=cycle + 1,
-                               target=intention.target, transition=transition, reason=reason),
+                               target=intention.target, transition=transition,
+                               reason=f'{self.crop_name}: stress line {config.trigger:g}%. {reason}'),
             ),
         )
         return assessment
@@ -108,6 +109,7 @@ class BDIZoneAgent(ZoneAgent):
         # not depend on the price, so the Manager can use it to set the price without feedback.
         deficit = sum(max(0.0, config.trigger - a['level']) for a in assessments) * config.litres_per_point
         report = dict(status, urgent_demand=demand, urgent_plots=[a['cell'] for a in urgent], deficit=deficit,
+                      irrigation_checks=[a['outcome'] for a in assessments if a.get('outcome', {}).get('investigation')],
                       urgent_deliverable=sum(min(a['amount'], config.plot_budget) for a in urgent),
                       drying_plots=drying, air=air)
         bus.send(cycle, self.name, MANAGER, 'zone-evidence', report,

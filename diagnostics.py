@@ -8,6 +8,13 @@ MESSAGE_KIND = 'diagnostic-task'
 def diagnose(outlook):
     """Summarize independent observations without treating a plausible cause as proven."""
     findings = []
+    for report in outlook['reports']:
+        checks = report.get('irrigation_checks', [])
+        if checks:
+            findings.append(dict(kind='irrigation-response', label=f"{report['zone']}: irrigation response needs investigation",
+                                 status='undetermined',
+                                 evidence=[f"{c['cell']}: {c['failed_windows']} failed observation windows." for c in checks],
+                                 interpretation='Repeated shortfalls exceed the noise allowance. Inspect delivery and the probe, and review drying conditions. Small test doses replace larger requests while the check remains open.'))
     observed, scheduled = outlook['observed_inflow'], outlook['scheduled_inflow']
     if observed < scheduled - 1e-8:
         findings.append(dict(

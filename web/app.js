@@ -9,6 +9,7 @@ const num = n => Math.round(n).toLocaleString('en-US');
 const L = n => num(n) + ' L';
 const pct = n => Math.round(n) + '%';
 const precisePct = n => n.toFixed(2) + '%';
+const thresholdPct = n => Number(n.toFixed(1)) + '%';
 const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 const list = xs => xs.length < 2 ? xs.join('') : xs.slice(0, -1).join(', ') + ' and ' + xs[xs.length - 1];
 const cfg = () => state.config;
@@ -17,9 +18,11 @@ const clockAt = t => { const m = t * cfg().tick_minutes;
   return `Day ${1 + Math.floor(m / 1440)} · ${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; };
 const duration = ticks => { const h = ticks * cfg().tick_minutes / 60; return h % 24 === 0 ? plural(h / 24, 'day') : plural(h, 'hour'); };
 const left = ticks => { const h = Math.ceil(ticks * cfg().tick_minutes / 60), d = Math.floor(h / 24), r = h % 24; return `${d ? d + ' d ' : ''}${r || !d ? r + ' h' : ''} left`.trim(); };
-const referenceDailyDemand = () => state.cells.length * state.environment.base_drying_rate * DAY() * cfg().litres_per_point;
+const referenceDailyDemand = () => state.reference_daily_demand ?? state.cells.length * state.environment.base_drying_rate * DAY() * cfg().litres_per_point;
+const zoneProfile = zone => state.zones.find(z => z.name === zone);
+const deadlineLabel = cycles => cycles == null ? 'No falling trend' : cycles <= 0 ? 'At stress line' : `${(cycles * cfg().tick_minutes / 60).toFixed(1)} h to stress`;
 const decisionFor = id => state.requests.find(r => r.cell === id);
-const stateOf = m => m < cfg().critical ? 'crit' : m < cfg().trigger ? 'need' : 'ok';
+const stateOf = (m, profile = cfg()) => m < profile.critical ? 'crit' : m < profile.trigger ? 'need' : 'ok';
 const STATE_LABEL = {ok: 'Healthy', need: 'Needs water', crit: 'Critical'};
 const ZONE_VAR = ['--z-north', '--z-east', '--z-west', '--z-south'];   // fixed order, never cycled
 const zoneColor = z => `var(${ZONE_VAR[state.zone_names.indexOf(z)]})`;
@@ -65,7 +68,7 @@ function render() {
   $('pricing-control').hidden = state.policy !== 'planning';
   $('pricing').value = state.pricing || 'current';
   renderControls();
-  if (view === 'farm') { renderField(); renderManager(); renderTank(); renderPlot(); renderPlan(); if ($('moisture-history').open) drawChart(); }
+  if (view === 'farm') { renderField(); renderDecisionBoard(); renderOutcomes(); renderManager(); renderTank(); renderPlot(); renderPlan(); if ($('moisture-history').open) drawChart(); }
   else if (view === 'details') { renderMessages(); renderRows(); }
   else if (view === 'runs') renderRunsView();
 }
@@ -92,27 +95,90 @@ function renderControls() {
 function renderField() {
   const c = cfg();
   $('field-tank').textContent = `Tank ${pct(100 * state.tank / state.capacity)} full`;
-  $('legend').innerHTML = `<span class="legend-critical">Critical &lt; ${c.critical}%</span>
-    <span class="legend-dry">Dry &lt; ${c.trigger}%</span><span>Healthy ≥ ${c.trigger}%</span>
+  $('legend').innerHTML = `<span class="legend-critical">Critical for crop</span>
+    <span class="legend-dry">Below crop stress line</span><span>Above crop stress line</span>
     <span class="legend-watered">Watered</span>`;
   $('field').innerHTML = state.zone_names.map(zoneBlock).join('');
 }
 
 function zoneBlock(zone) {
   const cells = state.cells.filter(c => c.zone === zone);
+  const profile = zoneProfile(zone);
   const average = cells.reduce((sum, cell) => sum + cell.moisture, 0) / cells.length;
   return `<section class="zone" aria-label="${esc(zone)} zone">
-    <div class="zone-head"><h3>${esc(zone)}</h3><span class="soft">${pct(average)} avg.</span></div>
+    <div class="zone-head"><h3>${esc(zone)} <span class="crop-name">${esc(profile.crop || 'Tomato')}</span></h3><span class="soft">${pct(average)} avg.</span></div>
+    <p class="crop-profile">${esc(profile.stage || 'Reference crop')} · ${profile.root_depth_m ?? .7} m roots<br>Stress below ${thresholdPct(profile.trigger ?? cfg().trigger)} · Critical below ${thresholdPct(profile.critical ?? cfg().critical)}</p>
+    ${profile.kc != null ? `<p class="crop-profile">Kc ${profile.kc.toFixed(3)} · ${profile.etc_mm_day.toFixed(2)} mm/day potential use</p>` : ''}
     <div class="plots">${cells.map(plotButton).join('')}</div></section>`;
 }
 
 function plotButton(cell) {
-  const moisture = cell.moisture, status = stateOf(moisture);
-  const watered = decisionFor(cell.id)?.allocated > 0;
+  const moisture = cell.moisture, status = stateOf(moisture, cell);
+  const decision = decisionFor(cell.id);
+  const watered = (decision?.delivered ?? decision?.allocated ?? 0) > 0;
   return `<button class="plot ${status}${watered ? ' watered' : ''}${cell.id === selected ? ' sel' : ''}"
       data-cell="${esc(cell.id)}" aria-pressed="${cell.id === selected}"
-      aria-label="${esc(cell.id)}, ${Math.round(moisture)} percent, ${STATE_LABEL[status].toLowerCase()}${watered ? ', watered this cycle' : ''}">
+      aria-label="${esc(cell.id)}, ${esc(cell.crop)}, ${Math.round(moisture)} percent, ${STATE_LABEL[status].toLowerCase()}${watered ? ', watered this cycle' : ''}">
     <span class="pid">${esc(cell.id)}</span><span class="pct">${pct(moisture)}</span></button>`;
+}
+
+// ---------- decision board and feedback ----------
+function renderDecisionBoard() {
+  const rows = state.assessment?.decision_board;
+  $('decision-board-cycle').textContent = state.tick ? clockAt(state.tick) : 'Waiting to start';
+  if (!rows) {
+    $('decision-board').innerHTML = '<p class="soft">Step one cycle to compare the four agents’ needs and the Manager’s decisions.</p>';
+    $('negotiation').innerHTML = '<p class="soft">Offers, responses, and confirmations appear after a BDI cycle with water requests.</p>';
+    return;
+  }
+  $('decision-board').innerHTML = `<div class="table-box"><table class="decision-table">
+    <caption class="small soft">Protection is a forecast need; actual delivery can be lower than authorization when an emitter is blocked.</caption>
+    <thead><tr><th scope="col">Zone / crop</th><th scope="col">Time to stress</th><th scope="col">Requested</th><th scope="col">Protection</th><th scope="col">Offered</th><th scope="col">Authorized</th><th scope="col">Delivered</th><th scope="col">Manager’s reason</th></tr></thead>
+    <tbody>${rows.map(r => `<tr><th scope="row">${esc(r.zone)}<span class="crop-name">${esc(r.crop)}</span></th>
+      <td>${deadlineLabel(r.deadline_cycles)}</td><td class="num">${L(r.requested)}</td><td class="num">${L(r.protective)}</td>
+      <td class="num">${r.offered == null ? '—' : L(r.offered)}</td><td class="num">${L(r.allocated)}</td><td class="num">${L(r.delivered)}</td>
+      <td class="decision-reason">${esc(r.reason)}${r.deferred ? `<span class="small soft"> ${r.deferred} deferred plots.</span>` : ''}</td></tr>`).join('')}</tbody>
+  </table></div>`;
+  const round = state.assessment?.negotiation;
+  if (!round) {
+    $('negotiation').innerHTML = `<p class="soft">${state.policy === 'baseline' ? 'Baseline does not negotiate.' : 'No final water requests to negotiate this cycle.'}</p>`;
+    return;
+  }
+  $('negotiation').innerHTML = `<p class="soft small">${esc(round.rule)}</p><ol class="negotiation-list">${state.zone_names.map(zone => {
+    const plots = round.plots.filter(r => r.zone === zone);
+    if (!plots.length) return `<li><strong>${esc(zone)}</strong><p class="soft">No active requests in this round; monitoring or already deferred after shared diagnosis.</p></li>`;
+    const count = action => plots.filter(r => r.action === action).length;
+    const offered = plots.reduce((sum, r) => sum + r.offered, 0), allocated = plots.reduce((sum, r) => sum + r.allocated, 0);
+    const unmet = plots.filter(r => !r.minimum_met).length;
+    return `<li><strong>${esc(zone)} · ${esc(plots[0].crop)}</strong><p>Manager offered <b>${L(offered)}</b>.</p>
+      <p class="soft">Agent accepted ${count('accept')}, countered ${count('counter')}, and deferred ${count('defer')} plot offers.</p>
+      <p>Manager confirmed <b>${L(allocated)}</b>${Math.abs(allocated - offered) > .5 ? ` (${allocated > offered ? '+' : '−'}${L(Math.abs(allocated - offered))} from the offer)` : ''}.</p>
+      ${unmet ? `<p class="soft small">${unmet} protective needs remain partly unmet and return for review next cycle.</p>` : ''}</li>`;
+  }).join('')}</ol>`;
+}
+
+function outcomeLabel(o) {
+  if (o.investigation) return 'Investigation open';
+  return ({waiting:'Waiting for watering', unavailable:'Sensor unavailable', collecting:'Collecting evidence',
+           suspect:'Possible shortfall', investigate:'Investigation open', consistent:'Response consistent',
+           recovered:'Response recovered', inconclusive:'Inconclusive'})[o.status] || o.status;
+}
+
+function renderOutcomes() {
+  const checks = state.assessment?.outcomes || [];
+  const active = checks.filter(o => o.investigation);
+  const suspects = checks.filter(o => !o.investigation && o.failed_windows > 0);
+  $('outcomes-summary').textContent = `${active.length} investigations · ${suspects.length} suspicions`;
+  const expanded = $('outcome-details')?.open;
+  const ordered = [...checks].sort((a, b) => Number(b.investigation) - Number(a.investigation) || b.failed_windows - a.failed_windows || a.cell.localeCompare(b.cell));
+  $('outcomes').innerHTML = `${active.length ? `<p class="outcome-alert">${active.map(o => esc(o.cell)).join(', ')}: repeated shortfalls. Inspect the emitter, sensor, and drying conditions. The cause remains unconfirmed.</p>` : `<p class="soft">${checks.length ? 'No response investigation is currently open. A quiet monitor is not proof that every dose worked.' : 'Run a few cycles to collect observations after watering.'}</p>`}
+    <p class="small soft">Try “Investigate a blocked emitter”: E-01 starts blocked with ideal soil sensors. Step ten cycles, select E-01, then repair its emitter to watch recovery. In other scenarios, noise can require longer observation windows.</p>
+    <details class="disclosure" id="outcome-details" ${expanded ? 'open' : ''}><summary>Observation evidence by plot</summary>
+    <div class="table-box"><table><thead><tr><th scope="col">Plot</th><th scope="col">Result</th><th scope="col">Expected</th><th scope="col">Observed</th><th scope="col">Tolerance</th><th scope="col">Failed windows</th></tr></thead>
+    <tbody>${ordered.map(o => `<tr><th scope="row"><button class="plot-link" data-cell="${esc(o.cell)}">${esc(o.cell)}</button></th><td>${esc(outcomeLabel(o))}</td>
+      <td>${o.expected == null ? '—' : precisePct(o.expected)}</td><td>${o.observed == null ? '—' : precisePct(o.observed)}</td>
+      <td>${o.tolerance == null ? '—' : Number(o.tolerance.toFixed(2)) + ' points'}</td><td>${o.failed_windows}</td></tr>`).join('')}</tbody></table></div>
+    <p class="small soft">Readings are taken before this cycle’s watering. Comparisons use the agent’s drying estimate and approved doses, not hidden simulator fault flags. Each failed window is counted once; two consistent windows close an investigation.</p></details>`;
 }
 
 // ---------- cycle report ----------
@@ -135,9 +201,10 @@ function renderManager() {
 
   let html = `<div class="cycle-report">
     <section><h3>Observed before watering</h3>
-      <p><strong>${esc(scope)}.</strong> The agents estimated ${plural(totals.estimated_dry, 'plot')} below ${cfg().trigger}%.
+      <p><strong>${esc(scope)}.</strong> The agents estimated ${plural(totals.estimated_dry, 'plot')} below their crop’s stress line.
       ${a.stressed.length ? `Stressed zones: ${esc(list(a.stressed))}.` : ''}</p></section>
     <section><h3>Decision</h3>
+      <p class="soft">${esc(a.allocation_policy || 'Critical requests are served first.')}</p>
       <p>Final requests totaled <strong>${L(totals.requested)}</strong>.
       ${totals.deferred ? `${esc(list(deferredZones))} deferred ${plural(totals.deferred, 'dose')} after sharing evidence.` : 'No doses were deferred in response to shared evidence.'}</p></section>
     <section><h3>Water delivered</h3>
@@ -150,7 +217,7 @@ function renderManager() {
       <p><strong>Critical plots: ${totals.critical_before} → ${totals.critical_after}.</strong>
       Plots below the watering threshold: ${totals.dry_before} → ${totals.dry_after}.</p>
       <p>${recovered} left the critical range; ${newlyCritical} entered it. ${esc(remaining)}</p>
-      ${state.yield_index != null ? `<p>Modeled yield index: <strong>${pct(100 * state.yield_index)}</strong> of water-unlimited yield over this run.</p>` : ''}
+      ${state.et_fraction != null ? `<p>Actual water use reached <strong>${pct(100 * state.et_fraction)}</strong> of potential crop demand over this run.</p>` : ''}
     </section>
   </div>`;
 
@@ -161,7 +228,7 @@ function renderManager() {
       <caption class="small muted">Simulated soil before → after the cycle</caption>
       <thead><tr><th scope="col">Zone</th><th scope="col">Dry plots</th><th scope="col">Critical plots</th>
         <th scope="col">Final request</th><th scope="col">Delivered</th><th scope="col">Deferred doses</th></tr></thead>
-      <tbody>${zones.map(z => `<tr><th scope="row">${esc(z.zone)}</th><td>${z.dry_before} → ${z.dry_after}</td>
+      <tbody>${zones.map(z => `<tr><th scope="row">${esc(z.zone)} · ${esc(z.crop || 'Tomato')}</th><td>${z.dry_before} → ${z.dry_after}</td>
         <td>${z.critical_before} → ${z.critical_after}</td><td>${L(z.requested)}</td>
         <td>${L(z.delivered)}</td><td>${z.deferred}</td></tr>`).join('')}</tbody>
     </table></div>
@@ -233,13 +300,14 @@ function renderTank() {
 
 // ---------- selected plot ----------
 function renderPlot() {
-  const s = state, c = cfg();
+  const s = state;
   const cell = selected && s.cells.find(x => x.id === selected);
   if (!cell) {
     $('plot').innerHTML = `<h2 id="plot-title">Selected plot</h2><p class="muted">Select a plot in the field to see its history, what its zone agent asked for and what the Manager decided.</p>`;
     return;
   }
-  const p = cell.plan, r = decisionFor(cell.id), st = stateOf(cell.moisture), zone = esc(cell.zone);
+  const c = {...cfg(), ...cell};
+  const p = cell.plan, r = decisionFor(cell.id), st = stateOf(cell.moisture, cell), zone = esc(cell.zone);
   const expanded = $('plot-context')?.open;
   const h = cell.history, n = Math.max(1, h.length - 1), x = i => i * 220 / n, y = v => (100 - v) * .72;
   const path = h.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(' ');
@@ -256,12 +324,19 @@ function renderPlot() {
     : `The ${zone} agent ${est}. That is below the line, but at the current water price waiting still scored better than watering.`;
   else agent = `The ${zone} agent ${est}, so it asked for ${L(p.amount)}: ` + (p.option === 'full' ? `enough to refill it to field capacity (${c.target}%)` : 'half of a full refill, to save water') +
     (p.priority === 'critical' ? `. Below ${c.critical}%, so it marked the request critical.` : '.');
-  if (r) mgr = r.status === 'approved' ? (s.assessment?.shortage ? 'Approved in full. Critical plots are served first, and there was enough left for this one.' : 'Approved in full. There was enough water for every request.')
-    : r.status === 'adjusted' ? `Reduced to ${L(r.allocated)}. Water was short, so ${r.priority === 'critical' ? 'the critical plots shared what was in the tank' : 'critical plots were served first and the rest shared what was left'}.`
-    : /empty/.test(r.reason) ? 'Rejected. The tank was empty.' : `Rejected. Water was short, and plots below ${c.critical}% needed all of it.`;
-  if (r && s.assessment?.irrigation_plan) mgr = r.reason;
+  if (r) mgr = r.reason;
   $('plot').innerHTML = `<div class="plot-head"><h2 id="plot-title" tabindex="-1">${esc(cell.id)} <span class="sub">${zone}</span></h2>
     <span class="badge ${st}">${STATE_LABEL[st]}</span></div>
+    <p class="soft">${esc(cell.crop)} · ${esc(cell.stage)} · Shared loam soil<br>Stress below ${pct(c.trigger)} · ${c.root_depth_m} m roots · ${num(c.litres_per_point)} L per moisture point</p>
+    ${cell.kc != null ? `<details class="disclosure" id="crop-math" ${$('crop-math')?.open ? 'open' : ''}>
+      <summary>How this crop uses water</summary>
+      <p>Day ${Math.floor(cell.age_days)} · ${esc(cell.stage)}. The crop coefficient (Kc) changes as the plant grows.</p>
+      <p>Reference evaporation and transpiration (ET₀) × Kc = potential crop demand (ETc).</p>
+      <p><strong>${cell.eto_mm_day.toFixed(2)} × ${cell.kc.toFixed(3)} ≈ ${cell.etc_mm_day.toFixed(2)} mm/day</strong> · ${L(cell.etc_mm_day * cfg().cell_area_m2)} per plot at standard conditions.</p>
+      <p>The root zone stores ${cell.taw_mm.toFixed(1)} mm of available water. The crop can use ${cell.raw_mm.toFixed(1)} mm before stress begins. Current stress factor (Ks) is ${Math.min(1, cell.moisture / cell.trigger).toFixed(2)}.</p>
+      <p class="small soft">Tucson 11 W, NOAA 2024–25 monthly temperature averages. FAO-56 Hargreaves estimate with simulated heat. Rain, local drying and water stress change actual use. The irrigation request also considers stored water.</p>
+      <p><a href="https://www.fao.org/4/X0490E/x0490e0b.htm" target="_blank" rel="noopener">FAO crop coefficients</a> · <a href="https://www.fao.org/4/X0490E/x0490e0e.htm" target="_blank" rel="noopener">Root storage and stress</a></p>
+    </details>` : ''}
     <div class="plot-summary">
       <div><div class="label">Soil moisture</div><strong>${pct(cell.moisture)}</strong></div>
       ${p ? `<div><div class="label">Forecast before watering</div><strong>${air ? precisePct(p.forecast) : pct(p.forecast)}</strong></div>` : ''}
@@ -273,7 +348,14 @@ function renderPlot() {
       <p class="soft">${esc(bdi.intention.reason)}</p>
       ${bdi.shared_evidence ? `<p class="soft">Original proposal: ${L(bdi.proposed_litres)}. Revised after reports from ${esc(bdi.shared_evidence.zones.join(', '))}.</p>` : ''}
     </div>` : `<p class="soft">${esc(agent)}</p>`}
-    ${p ? `<div class="plot-allocation"><span>Requested <b>${L(p.amount)}</b></span><span>Delivered <b>${L(r?.allocated || 0)}</b></span></div>` : ''}
+    ${p?.minimum_dose !== undefined ? `<div class="plot-decision"><h3>Crop needs and Manager decision</h3><p>${deadlineLabel(p.deadline_cycles)} · ${esc(p.confidence)} confidence</p><p>Protective need: <strong>${L(p.minimum_dose)}</strong>. Desired refill: ${L(p.amount)}.</p><p class="soft">${esc(mgr)}</p></div>` : ''}
+    ${p ? `<div class="plot-allocation"><span>Requested <b>${L(p.amount)}</b></span><span>Delivered <b>${L(r?.delivered ?? r?.allocated ?? 0)}</b></span></div>` : ''}
+    ${p?.negotiation ? `<div class="plot-decision"><h3>Negotiation</h3><p>Offered ${L(p.negotiation.offered)} · ${esc(p.negotiation.action)} · feasible protection ${L(p.negotiation.minimum)}</p><p class="soft">${esc(p.negotiation.reason)}</p><p>Confirmed ${L(r?.allocated || 0)} for this cycle. Reconsidered next cycle.</p></div>` : ''}
+    ${p?.outcome ? `<div class="plot-decision"><h3>Irrigation response · ${esc(outcomeLabel(p.outcome))}</h3><p class="soft">${esc(p.outcome.reason)}</p>${p.outcome.expected != null ? `<p>Expected ${precisePct(p.outcome.expected)} · observed ${precisePct(p.outcome.observed)} · tolerance ${Number(p.outcome.tolerance.toFixed(2))} points.</p>` : ''}<p class="small soft">Checked before this cycle’s watering; ${p.outcome.failed_windows} failed windows. ${p.outcome.investigation ? 'Investigation open; small test doses while irrigation is needed.' : ''}</p></div>` : ''}
+    <div class="plot-decision"><h3>Simulator fault control</h3>
+      <p class="small soft">${cell.emitter_blocked ? 'Emitter blocked; no approved water reaches this plot.' : 'Emitter working.'} Agents learn from observations, not this switch.</p>
+      <button class="btn" data-event="${cell.emitter_blocked ? 'repair-emitter' : 'block-emitter'}">${cell.emitter_blocked ? 'Repair emitter' : 'Block emitter'}</button>
+    </div>
     <details class="disclosure" id="plot-context" ${expanded ? 'open' : ''}>
       <summary>Plot history and readings</summary>
       ${p ? `<p class="soft">Start of cycle: ${p.reading == null ? 'sensor unavailable; estimate carried forward' : `sensor ${pct(p.reading)}`}.
@@ -294,7 +376,7 @@ function renderPlot() {
 // ---------- moisture over time ----------
 function drawChart() {
   const box = $('chart'), tip = $('chart-tip'), hist = state.zone_history, c = cfg(), zones = state.zone_names, last = hist[hist.length - 1];
-  $('chart-legend').innerHTML = zones.map((z, i) => `<span><span style="width:16px;height:2px;border-radius:1px;background:${zoneColor(z)}"></span>${esc(z)} <b>${pct(last[i + 1])}</b></span>`).join('') +
+  $('chart-legend').innerHTML = zones.map((z, i) => `<span><span style="width:16px;height:2px;border-radius:1px;background:${zoneColor(z)}"></span>${esc(z)} · ${esc(zoneProfile(z).crop || 'Tomato')} <b>${pct(last[i + 1])}</b> (stress ${pct(zoneProfile(z).trigger ?? c.trigger)})</span>`).join('') +
     `<span><span class="band" style="background:var(--heat-band)"></span>Heatwave</span><span><span class="band" style="background:var(--drought-band)"></span>Drought</span>
      <span><span class="band" style="background:var(--pump-band)"></span>Pump failure</span><span><span style="width:2px;height:12px;background:var(--water)"></span>Tank topped up</span>`;
   box.querySelector('svg')?.remove(); box.querySelector('.chart-empty')?.remove();
@@ -315,10 +397,10 @@ function drawChart() {
       const edge = X(a) > W - m.r - 90;                                     // near the right edge: keep the label inside
       labels += `<text x="${edge ? W - m.r - 6 : X(a) + 8}" y="${m.t + 16 + row * 14}" text-anchor="${edge ? 'end' : 'start'}" font-size="11" fill="#D9B58A" ${HALO}>${band[1]}</text>`; }
   }
-  for (const v of [c.target, c.trigger, c.critical, 0]) g += `<text x="${m.l - 6}" y="${Y(v) + 4}" text-anchor="end" font-size="11" class="mono" fill="var(--muted)">${v}%</text>`;
-  for (const [v, col, label, txt] of [[c.trigger, 'var(--line-trigger)', `Irrigation line ${c.trigger}%`, 'var(--soft)'], [c.critical, 'var(--line-critical)', `Critical line ${c.critical}%`, '#E09A82']])
-    { g += `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="${col}" stroke-dasharray="4 4"/>`;
-      labels += `<text x="${W - m.r - 8}" y="${Y(v) - 6}" text-anchor="end" font-size="11" fill="${txt}" ${HALO}>${label}</text>`; }
+  for (const v of [100, 75, 50, 25, 0]) g += `<text x="${m.l - 6}" y="${Y(v) + 4}" text-anchor="end" font-size="11" class="mono" fill="var(--muted)">${v}%</text>`;
+  for (const z of state.zones) {
+    g += `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(z.trigger ?? c.trigger)}" y2="${Y(z.trigger ?? c.trigger)}" stroke="${zoneColor(z.name)}" opacity=".5" stroke-dasharray="4 4"/>`;
+  }
   for (let t = Math.ceil(t0 / DAY()) * DAY(); t <= t1; t += DAY())
     g += `<text x="${X(t)}" y="${H - 6}" text-anchor="${t === t0 ? 'start' : 'middle'}" font-size="11" class="mono" fill="var(--muted)">Day ${t / DAY() + 1}</text>`;
   for (const e of state.events) {                                           // refills as hairline markers
@@ -364,9 +446,9 @@ function drawChart() {
 }
 
 // ---------- details: messages and decisions ----------
-const KINDS = [['all', 'All'], ['recommendation', 'Recommendations'], ['decision', 'Manager decisions'], ['intention', 'Intention changes'], ['zone-evidence', 'Zone evidence'], ['shared-outlook', 'Shared outlook'], ['diagnostic-task', 'Diagnostic tasks'], ['irrigation-plan', 'Irrigation plans'], ['zone-status', 'Zone status'], ['tank-status', 'Tank broadcasts']];
-const KIND_DOT = {recommendation: '#8D99A5', decision: '#5FA37E', intention: '#8D99A5', 'zone-evidence': '#B5AC98', 'shared-outlook': 'var(--water)', 'diagnostic-task': '#B5AC98', 'irrigation-plan': 'var(--water)', 'zone-status': '#B5AC98', 'tank-status': 'var(--water)'};
-const KIND_ONE = {recommendation: 'Recommendation', decision: 'Manager decision', intention: 'Intention change', 'zone-evidence': 'Zone evidence', 'shared-outlook': 'Shared outlook', 'diagnostic-task': 'Diagnostic task', 'irrigation-plan': 'Irrigation plan', 'zone-status': 'Zone status', 'tank-status': 'Tank broadcast'};
+const KINDS = [['all', 'All'], ['water-negotiation', 'Water negotiation'], ['irrigation-outcome', 'Irrigation response'], ['recommendation', 'Recommendations'], ['decision', 'Manager decisions'], ['intention', 'Intention changes'], ['zone-evidence', 'Zone evidence'], ['shared-outlook', 'Shared outlook'], ['diagnostic-task', 'Diagnostic tasks'], ['irrigation-plan', 'Irrigation plans'], ['zone-status', 'Zone status'], ['tank-status', 'Tank broadcasts']];
+const KIND_DOT = {'water-negotiation': 'var(--water)', 'irrigation-outcome': 'var(--crit)', recommendation: '#8D99A5', decision: '#5FA37E', intention: '#8D99A5', 'zone-evidence': '#B5AC98', 'shared-outlook': 'var(--water)', 'diagnostic-task': '#B5AC98', 'irrigation-plan': 'var(--water)', 'zone-status': '#B5AC98', 'tank-status': 'var(--water)'};
+const KIND_ONE = {'water-negotiation': 'Water negotiation', 'irrigation-outcome': 'Irrigation response', recommendation: 'Recommendation', decision: 'Manager decision', intention: 'Intention change', 'zone-evidence': 'Zone evidence', 'shared-outlook': 'Shared outlook', 'diagnostic-task': 'Diagnostic task', 'irrigation-plan': 'Irrigation plan', 'zone-status': 'Zone status', 'tank-status': 'Tank broadcast'};
 function renderMessages() {
   $('msg-filters').innerHTML = KINDS.map(([k, label]) => `<button data-filter="${k}" aria-pressed="${k === msgFilter}">${label}</button>`).join('');
   const ms = state.messages.filter(m => msgFilter === 'all' || m.kind === msgFilter);
@@ -393,12 +475,12 @@ function renderRows() {
     return `<tr><td>${r.tick}</td><td class="time">${clockAt(r.tick - 1)}</td><td class="cell-id">${esc(r.cell)}</td><td>${esc(r.zone)}</td>
       <td class="num">${pct(r.level)}</td><td class="num">${pct(r.forecast)}</td>
       <td>${r.priority === 'critical' ? '<span class="pill crit">Critical</span>' : '<span class="soft">Normal</span>'}</td>
-      <td>${({full: 'Full refill', part: 'Half refill', protect: 'Protective dose'})[r.option]}, ${L(r.amount)}</td><td><span class="pill ${cls}">${dec}</span></td></tr>`; }).join('');
+      <td>${({full: 'Full refill', part: 'Half refill', protect: 'Protective dose'})[r.option]}, ${L(r.amount)}</td><td><span class="pill ${cls}">${dec}</span>${r.delivered != null && Math.abs(r.delivered - r.allocated) > .5 ? `<div class="small soft">Actually delivered ${L(r.delivered)}</div>` : ''}</td></tr>`; }).join('');
 }
 function exportCsv() {
   const q = v => `"${String(v).replace(/"/g, '""')}"`;
-  const lines = [['cycle', 'time', 'cell', 'zone', 'estimate_pct', 'forecast_pct', 'priority', 'recommended', 'litres_asked', 'decision', 'litres_given', 'manager_reason'].join(',')]
-    .concat(filteredRows().map(r => [r.tick, clockAt(r.tick - 1), r.cell, r.zone, r.level.toFixed(1), r.forecast.toFixed(1), r.priority, r.option, Math.round(r.amount), r.status, Math.round(r.allocated), r.reason].map(q).join(',')));
+  const lines = [['cycle', 'time', 'cell', 'zone', 'estimate_pct', 'forecast_pct', 'priority', 'recommended', 'litres_asked', 'decision', 'litres_authorized', 'litres_delivered', 'manager_reason'].join(',')]
+    .concat(filteredRows().map(r => [r.tick, clockAt(r.tick - 1), r.cell, r.zone, r.level.toFixed(1), r.forecast.toFixed(1), r.priority, r.option, Math.round(r.amount), r.status, Math.round(r.allocated), Math.round(r.delivered ?? r.allocated), r.reason].map(q).join(',')));
   const url = URL.createObjectURL(new Blob([lines.join('\n')], {type: 'text/csv'})), a = document.createElement('a');
   a.href = url; a.download = 'agora-decisions.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -505,7 +587,7 @@ function renderRunComparison() {
   const rows = [
     ['Agent policy', r => POLICY_LABELS[r.summary.policy] || 'Baseline'],
     ['Water pricing', r => r.summary.pricing === 'forecast' ? '24-hour forecast' : 'Current tank level'],
-    ['Simulation model', r => r.summary.simulation_model === 'flow-limited' ? 'Flow-limited' : 'Earlier or unrecorded'],
+    ['Simulation model', r => ({'mixed-crop-fao56': 'FAO-56 mixed crops', 'mixed-crop-v1': 'Mixed crops v1', 'flow-limited': 'Flow-limited'})[r.summary.simulation_model] || 'Earlier or unrecorded'],
     ['Seed', r => r.summary.seed ?? 'Unrecorded'],
     ['Duration', r => runHours(r.summary.simulated_hours)],
     ['Average moisture', r => pct(r.summary.average_moisture)],
@@ -514,7 +596,7 @@ function renderRunComparison() {
     ['Irrigation applied', r => L(r.summary.used)],
     ['Water supplied', r => L(r.summary.supplied)],
     ['Tank overflow', r => r.summary.spilled == null ? 'Unrecorded' : L(r.summary.spilled)],
-    ['Modeled yield index', r => r.summary.yield_index == null ? 'Unrecorded' : pct(100 * r.summary.yield_index)],
+    ['Actual / potential water use', r => r.summary.et_fraction == null ? 'Unrecorded' : pct(100 * r.summary.et_fraction)],
     ['Evaporation', r => L(r.summary.evaporated)],
     ['Latest-cycle decisions', r => { const d=r.summary.latest_decisions||{}; return `${d.approved||0} approved / ${d.adjusted||0} adjusted / ${d.rejected||0} rejected`; }],
   ];
@@ -547,8 +629,8 @@ function showView(v) {
 // ---------- guided walkthrough: reveal one recorded cycle at the reader's pace ----------
 const WALKTHROUGH = [
   {label: 'Meet the farm', title: 'Four zones share one tank',
-    caption: 'Every plot has its own soil moisture. A software agent watches each zone and suggests watering. A Manager coordinates the four zones because they all draw from the same tank.',
-    takeaway: 'In this example all four zones could use water, but North starts in the most urgent condition.'},
+    caption: 'Tomatoes, lettuce, peppers and wheat share the same loam soil. Each crop has its own root depth and stress line. A software agent watches each zone and suggests watering. A Manager coordinates the four zones because they all draw from the same tank.',
+    takeaway: 'North’s tomatoes start critically dry. Other crops respond according to their own stress thresholds.'},
   {label: 'Read the soil', title: 'An agent starts with a sensor reading',
     caption: 'Follow one plot in East. Its sensor gives an imperfect reading. We can see the true soil moisture in the simulator, while East has to estimate it from observations.',
     takeaway: 'The reading is evidence the agent can use. The true moisture shown here is visible to the viewer.'},

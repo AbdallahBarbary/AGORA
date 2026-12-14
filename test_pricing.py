@@ -63,5 +63,8 @@ class ForecastPricingTests(unittest.TestCase):
         state = farm.step()
         signal = state['water_price']
         self.assertEqual(signal['tank'], state['capacity'])
-        self.assertEqual(signal['reason'], 'projected-reserve')
+        self.assertEqual(signal['reason'], 'shortfall')
+        self.assertGreater(signal['projection']['unmet'], 0)
+        normal = Farm('healthy', policy='planning', pricing='forecast').step()['water_price']
+        self.assertGreater(signal['price'], normal['price'])
         self.assertGreater(signal['price'], 1)

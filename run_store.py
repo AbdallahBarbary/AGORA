@@ -32,7 +32,7 @@ class RunStore:
         cells = state.get('cells', [])
         config = state.get('config', {})
         average = sum(float(c.get('moisture', 0)) for c in cells) / max(1, len(cells))
-        critical = sum(float(c.get('moisture', 100)) < float(config.get('critical', 0)) for c in cells)
+        critical = sum(float(c.get('moisture', 100)) < float(c.get('critical', config.get('critical', 0))) for c in cells)
         latest = state.get('requests', [])
         decisions = {key: sum(r.get('status') == key for r in latest)
                      for key in ('approved', 'adjusted', 'rejected')}
@@ -58,8 +58,11 @@ class RunStore:
             'evaporated': float(state.get('evaporated', 0)),
             'spilled': float(state.get('spilled', 0)),
             'yield_index': state.get('yield_index'),
+            'et_fraction': state.get('et_fraction'),
             'latest_decisions': decisions,
             'zone_averages': zone_avgs,
+            'irrigation_investigations': sum(o.get('investigation', False) for o in (state.get('assessment') or {}).get('outcomes', [])),
+            'negotiation_counters': sum(r.get('action') == 'counter' for r in ((state.get('assessment') or {}).get('negotiation') or {}).get('plots', [])),
         }
 
     def save(self, state, name=None):

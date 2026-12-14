@@ -21,6 +21,7 @@
       <button id="view-farm" aria-current="page">Farm</button>
       <button id="view-details">Details</button>
       <button id="view-runs">Run history</button>
+      <a class="btn" href="/relay">RFID pots</a>
     </nav>
   </div>
 </header>
@@ -97,6 +98,13 @@
       <div id="active-events" aria-label="Active events"></div>
     </section>
 
+    <section class="card" aria-labelledby="decision-board-title">
+      <div class="card-head"><h2 id="decision-board-title">Manager decision board</h2><span class="small soft" id="decision-board-cycle">Waiting to start</span></div>
+      <p class="soft small">Compare crop needs, provisional offers, and final allocations. Try “Negotiate limited water” for a counteroffer and a voluntary deferral in one cycle.</p>
+      <div id="decision-board"></div>
+      <details class="disclosure" id="negotiation-panel"><summary>Water negotiation</summary><div id="negotiation"></div></details>
+    </section>
+
     <div class="row">
       <section class="card field-card" aria-labelledby="field-title">
         <div class="card-head">
@@ -125,6 +133,12 @@
         </details>
       </div>
     </div>
+
+    <section class="card" aria-labelledby="outcomes-title">
+      <div class="card-head"><h2 id="outcomes-title">Did watering work?</h2><span class="small soft" id="outcomes-summary">Waiting for observations</span></div>
+      <p class="soft small">Agents compare later sensor readings with the expected response. Three failed observation windows open an investigation; noisy readings may remain inconclusive.</p>
+      <div id="outcomes"></div>
+    </section>
 
     <details class="card disclosure" id="moisture-history">
       <summary>Moisture history</summary>

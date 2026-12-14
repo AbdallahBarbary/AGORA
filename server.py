@@ -6,6 +6,7 @@ from threading import Lock
 from engine import Config, Farm
 from environment import EnvironmentConfig
 from run_store import RunStore
+from pots import assess_pots
 
 DEFAULT_POLICY = 'bdi'
 farm=Farm(policy=DEFAULT_POLICY); lock=Lock(); root=Path(__file__).parent/'web'
@@ -76,7 +77,9 @@ class Handler(BaseHTTPRequestHandler):
                 snapshot=run_store.get_state(run_id)
                 if snapshot is None: return self.respond({'error':'Saved run not found'},404)
                 return _send_pdf(self,snapshot,f"agora-saved-run-{run_id}.pdf")
-        paths={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}
+        paths={'/':'index.html','/app.js':'app.js','/style.css':'style.css',
+               '/relay':'pots.html','/pots':'pots.html','/pots.js':'pots.js','/pots.css':'pots.css',
+               '/pot-vision.js':'pot-vision.js'}
         if self.path not in paths: return self.respond({'error':'Not found'},404)
         p=root/paths[self.path]; self.send_response(200)
         self.send_header('Content-Type',{'html':'text/html','js':'text/javascript','css':'text/css'}[p.suffix[1:]])
@@ -88,9 +91,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond({'error':'Origin rejected'},403)
         try:
             length=int(self.headers.get('Content-Length',0))
-            if length>4096: raise ValueError('Request too large')
+            if not 0 <= length <= (100_000 if self.path == '/api/pots' else 4096):
+                raise ValueError('Request too large')
             data=json.loads(self.rfile.read(length) or b'{}')
             if not isinstance(data,dict): raise ValueError('Expected a JSON object')
+            if self.path=='/api/pots':
+                # Advice only. Never advances the field simulator or communicates with hardware.
+                return self.respond(assess_pots(data))
             if self.path=='/api/runs':
                 if 'name' in data and not isinstance(data['name'],str): raise ValueError('Run name must be text')
                 with lock: saved=run_store.save(farm.state(),data.get('name'))

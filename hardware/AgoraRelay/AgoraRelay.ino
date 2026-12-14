@@ -1,0 +1,104 @@
+// AGORA supervised Uno R3. Active-LOW relay board ONLY, COM to NO.
+// D2..D5 external 10k pull-ups. D8 float closed to GND when water is available.
+// A0..A3 external 100k pull-downs. Read RELAY.md before applying motor power.
+#include <avr/wdt.h>
+const byte pump[] = {2,3,4,5};
+const byte floatPin = 8;
+unsigned long started[4], lastFrame, lastKeep;
+unsigned int frame, pulseMs, token;
+byte running;
+bool dosed[4], used, permitted;
+int raw[4];
+
+bool wet() { return digitalRead(floatPin)==LOW; }
+bool valid(int n) { return n > 0 && n < 1023; }
+
+void setup() {
+  wdt_disable();
+  for (byte pin : pump) {
+    digitalWrite(pin,HIGH);
+    pinMode(pin,OUTPUT);
+  }
+  pinMode(floatPin,INPUT_PULLUP);
+  Serial.begin(115200);
+  wdt_enable(WDTO_1S);
+}
+
+void finish(bool complete) {
+  for (byte pin : pump) digitalWrite(pin,HIGH);
+  permitted = false;
+  if (!running) return;
+  byte channel = running;
+  running = 0;
+  Serial.print(F("END ")); Serial.print(token);
+  Serial.print(' '); Serial.print(channel);
+  Serial.println(complete ? F(" OK") : F(" STOP"));
+}
+
+void report() {
+  if (++frame == 0) frame++;
+  used = false;
+  for (byte i=0;i<4;i++) {
+    analogRead(A0+i);
+    long sum = 0;
+    for (byte j=0;j<8;j++) sum += analogRead(A0+i);
+    raw[i] = sum/8;
+  }
+  permitted = wet() && !running;
+  Serial.print(F("RELAY ")); Serial.print(frame);
+  for (int n : raw) { Serial.print(' '); Serial.print(n); }
+  Serial.print(' '); Serial.print(wet() ? 1 : 0);
+  Serial.print(' '); Serial.println(running);
+}
+
+void command(char *line) {
+  if (!strcmp(line,"STOP")) { finish(false); return; }
+  if (!strcmp(line,"KEEP")) { if (running) lastKeep=millis(); return; }
+  // Parse strictly so overflow or a truncated command cannot become a dose.
+  if (strncmp(line, "PULSE ", 6) || !frame || running || used) return;
+  unsigned long fields[3] = {};
+  char *p = line + 6;
+  for (byte i = 0; i < 3; i++) {
+    if (*p < '0' || *p > '9') return;
+    do {
+      fields[i] = fields[i] * 10 + *p++ - '0';
+      if (fields[i] > 65535UL) return;
+    } while (*p >= '0' && *p <= '9');
+    if (*p != (i < 2 ? ' ' : '\0')) return;
+    p++;
+  }
+  if (fields[0] != frame || fields[1] < 1 || fields[1] > 4 || fields[2] < 200 || fields[2] > 2000) return;
+  used = true;
+  byte i = fields[1] - 1;
+  if (!permitted || !wet() || !valid(raw[i]) || !valid(analogRead(A0+i)) ||
+      (dosed[i] && millis()-started[i]<300000UL)) return;
+  permitted=false;
+  token=frame;
+  pulseMs=fields[2];
+  started[i]=lastKeep=millis();
+  dosed[i]=true;
+  running=i+1;
+  digitalWrite(pump[i],LOW);
+}
+
+void loop() {
+  wdt_reset();
+  unsigned long now=millis();
+  if (!wet()) permitted=false;
+  if (running) {
+    byte i=running-1;
+    if (!wet() || now-lastKeep>=750 || !valid(analogRead(A0+i))) finish(false);
+    else if (now-started[i]>=pulseMs) finish(true);
+  }
+  if (now-lastFrame>=250) { lastFrame=now; report(); }
+  static char line[26];
+  static byte len = 0;
+  if (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == '\n') {
+      if (len < sizeof(line)) { line[len] = 0; command(line); }
+      len = 0;
+    } else if (ch < 32 || ch > 126) len = sizeof(line);
+    else if (len < sizeof(line)) line[len++] = ch;
+  }
+}

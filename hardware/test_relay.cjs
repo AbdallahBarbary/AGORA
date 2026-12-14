@@ -1,0 +1,99 @@
+// Optional browser integration test. Run from the repository root with Playwright installed.
+// Uses a private in-memory farm on a temporary loopback port, never the user's dashboard.
+const assert = require('node:assert/strict');
+const {spawn} = require('node:child_process');
+const {once} = require('node:events');
+const {chromium} = require('playwright-core');
+
+async function test() {
+  const server = spawn('python', ['-c', [
+    'from server import Handler, ThreadingHTTPServer',
+    'http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)',
+    'print(http.server_port, flush=True)',
+    'http.serve_forever()'
+  ].join('\n')], {stdio: ['ignore', 'pipe', 'inherit']});
+  let browser;
+  try {
+    const [port] = await once(server.stdout, 'data');
+    browser = await chromium.launch({executablePath: process.env.CHROME_PATH});
+    const page = await browser.newPage({viewport: {width: 1100, height: 800}});
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on('pageerror', err => errors.push(err.message));
+    await page.route('https://**', route => route.abort());
+    await page.addInitScript(() => {
+      window.sent = [];
+      window.water = 1;
+      let seq=0, active=0, timer, send;
+      const port = {
+        async open() {
+          this.readable = new ReadableStream({start(c) {
+            send = line => c.enqueue(new TextEncoder().encode(line+'\r\n'));
+            timer = setInterval(() => send('RELAY '+(++seq)+' 575 560 500 500 '+window.water+' '+active),250);
+          },cancel(){clearInterval(timer);}});
+          this.writable = new WritableStream({write(bytes){
+            const s = new TextDecoder().decode(bytes).trim();
+            window.sent.push(s);
+            if (s.startsWith('PULSE ')) {
+              const [,id,pin,ms] = s.split(' ');
+              active = +pin;
+              setTimeout(()=>{active=0;send('END '+id+' '+pin+' OK');},Number(ms));
+            }
+          }});
+        },
+        async close(){clearInterval(timer);}
+      };
+      Object.defineProperty(navigator,'serial',{value:{requestPort:async()=>port}});
+    });
+    const base = 'http://127.0.0.1:'+String(port).trim();
+    await page.goto(base+'/',{waitUntil:'domcontentloaded'});
+    await page.waitForSelector('#scenario option',{state:'attached'});
+    assert.equal(await page.locator('#tabletop').count(),0);
+    await page.goto(base+'/pots');
+    await page.waitForURL(base+'/relay');
+    assert.equal(await page.locator('#other, #tare, #loaded').count(),0);
+    assert.equal(await page.evaluate(()=>parseFrame('POTS 10 400 400 400 400 100 0 1 1 0')),null);
+    async function scan(i,tag,crop='') {
+      await page.selectOption('#station',String(i));
+      await page.selectOption('#register',crop);
+      await page.fill('#uid',tag);
+      await page.press('#uid','Enter');
+    }
+    await scan(0,'000123','Lettuce');
+    assert.equal(await page.inputValue('#crop0'),'Lettuce');
+    await page.click('#connect');
+    await page.waitForFunction(()=>document.querySelector('#mode').textContent==='USB live');
+    await scan(1,'000123');
+    assert.equal(await page.inputValue('#crop1'),'');
+    await scan(0,'000123','Lettuce');
+    await scan(1,'000123');
+    assert.equal(await page.inputValue('#crop0'),'');
+    assert.equal(await page.inputValue('#crop1'),'Lettuce');
+    await page.locator('#pot1 summary').first().click();
+    for(const [name,value] of Object.entries({dry:900,wet:400,capacity_ml:200,rate:10}))
+      await page.fill('#'+name+'1',String(value));
+    await page.waitForFunction(()=>document.querySelector('#allocated1').textContent==='4 mL');
+    assert.equal(await page.locator('#dose').count(),0);
+    await page.evaluate(()=>window.water=0);
+    await page.waitForFunction(()=>document.querySelector('#tank').textContent.includes('low'));
+    await page.locator('#rate1').blur();
+    await page.click('#stop');
+    await page.evaluate(()=>window.water=1);
+    await page.waitForFunction(()=>document.querySelector('#tank').textContent.includes('above'));
+    assert.deepEqual(await page.evaluate(()=>window.sent),['STOP']);
+    await page.click('#stop');
+    await page.waitForFunction(()=>document.querySelector('#watering-log').textContent.includes('400 ms'),null,{timeout:10000});
+    assert.match(await page.innerText('#watering-log'),/Lettuce.*estimated 4 mL/);
+    assert.equal(await page.evaluate(()=>window.sent.filter(s=>s.startsWith('PULSE')).length),1);
+    assert.match(await page.evaluate(()=>window.sent.find(s=>s.startsWith('PULSE'))),/^PULSE \d+ 2 400$/);
+    await scan(1,'123456');
+    assert.equal(await page.inputValue('#crop1'),'');
+    await page.click('#connect');
+    assert.deepEqual(errors,[]);
+    console.log('RFID, startup, float, pulse and unknown tag passed.');
+  } finally {
+    server.kill();
+    await browser?.close();
+  }
+}
+test().catch(e => { console.error(e); process.exitCode = 1; });

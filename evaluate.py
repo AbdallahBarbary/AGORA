@@ -28,13 +28,17 @@ def trial(task):
             dry += counts['dry_after']
         else:
             state = farm.step()
-            critical += sum(c['moisture'] < farm.config.critical for c in state['cells'])
-            dry += sum(c['moisture'] < farm.config.trigger for c in state['cells'])
+            critical += sum(c['moisture'] < c.get('critical', farm.config.critical) for c in state['cells'])
+            dry += sum(c['moisture'] < c.get('trigger', farm.config.trigger) for c in state['cells'])
         peak = max(peak, farm.used - before)
     metrics = dict(critical=critical, dry=dry, delivered=farm.used, spill=farm.spilled,
                    final_tank=farm.tank, peak_delivery=peak)
     if flow_limited:
-        metrics['yield_pct'] = 100 * farm.state()['yield_index']
+        state = farm.state()
+        if 'et_fraction' in state:
+            metrics['water_demand_met_pct'] = 100 * state['et_fraction']
+        else:
+            metrics['yield_pct'] = 100 * state['yield_index']
     return scenario, policy, seed, metrics
 
 
@@ -72,7 +76,7 @@ def main():
     if args.reference and not (args.reference / 'engine.py').is_file():
         parser.error('The reference folder must contain engine.py.')
 
-    scenarios = args.scenario or tuple(s for s in SCENARIOS if s != 'shared-shortage')
+    scenarios = args.scenario or tuple(s for s in SCENARIOS if s not in ('shared-shortage', 'crop-comparison', 'response-check', 'negotiation-demo'))
     seeds = range(args.first_seed, args.first_seed + args.seeds)
     tasks = list(product(scenarios, POLICIES, seeds, [args.days]))
     print(f'{args.seeds} matched seeds, {args.days} days. Mean +/- sample standard deviation. '

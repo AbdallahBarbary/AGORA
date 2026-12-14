@@ -38,7 +38,7 @@ class EngineTests(unittest.TestCase):
             for tick in range(100):
                 if tick%10==0: f.refill()
                 before=f.tank; old={c['id']:c['moisture'] for c in f.cells}; f.step()
-                used=sum(r['allocated'] for r in f.last)
+                used=sum(r.get('delivered',r['allocated']) for r in f.last)
                 self.assertLessEqual(used,before+f.supply_per_cycle+1e-8)   # the cycle's supply arrives before the Manager plans
                 self.assertLessEqual(used,f.config.pump_budget+1e-8)
                 self.assertAlmostEqual(f.initial_water+f.added+f.supplied,f.tank+f.used)   # water in = water held + water used
@@ -48,11 +48,14 @@ class EngineTests(unittest.TestCase):
                     self.assertLessEqual(r['allocated'],r['amount']+1e-8)
                     self.assertLessEqual(r['allocated'],f.config.plot_budget+1e-8)
                 for c in f.cells:
-                    allocation=next((r['allocated'] for r in f.last if r['cell']==c['id']),0)
+                    allocation=next((r.get('delivered',r['allocated']) for r in f.last if r['cell']==c['id']),0)
                     w=f.conditions
-                    wet=min(100,min(100,old[c['id']]+allocation/f.config.litres_per_point)+w['rain'])
-                    stress=f.env.soil_evaporation_share+(1-f.env.soil_evaporation_share)*min(1,wet/f.config.trigger)
-                    expected=max(0,wet-f.drying_rate(c)*w['potential_factor']*stress)
+                    wet=min(100,min(100,old[c['id']]+allocation/c['litres_per_point'])+w['rain']*f.config.litres_per_point/c['litres_per_point'])
+                    stress = min(1, wet / c['trigger'])
+                    daily_mm = w['crop_demand'][c['zone']]['etc_mm_day']
+                    modifier = w['drying_factor'] / f.weather.drying_factor(w['temperature'])
+                    interval_mm = daily_mm * w['solar_factor'] * modifier * f.config.tick_minutes / 1440
+                    expected = max(0, wet - interval_mm * c['drying_scale'] * stress * f.config.cell_area_m2 / c['litres_per_point'])
                     self.assertAlmostEqual(c['moisture'],expected)
                     self.assertTrue(0<=c['moisture']<=100)
     def test_assessment_local_one_zone(self):
@@ -332,14 +335,14 @@ class EngineTests(unittest.TestCase):
             with self.assertRaises(ValueError): Farm().advance(bad)
     def test_scenario_names_and_top_up(self):
         self.assertEqual(set(SCENARIO_NAMES),set(SCENARIOS)); self.assertEqual(Farm().state()['scenarios'],SCENARIO_NAMES)
-        self.assertEqual(list(SCENARIOS),['healthy','one-zone','heatwave','shortage','shared-shortage'])
+        self.assertEqual(list(SCENARIOS),['healthy','one-zone','heatwave','shortage','shared-shortage','crop-comparison','response-check','negotiation-demo'])
         f=Farm('shortage'); start=f.tank; f.refill(50_000)                # a top-up only fills the tank to capacity
         self.assertEqual((f.tank,f.added),(f.capacity,f.capacity-start)); self.assertIn('did not fit',f.events[0]['text'])
         f.refill(); self.assertEqual((f.tank,f.added),(f.capacity,f.capacity-start))
     def test_every_scenario_starts_near_the_line(self):
         cfg=Config()
         for scenario in SCENARIOS:
-            f=Farm(scenario); self.assertTrue(any(c['moisture']<cfg.trigger for c in f.cells),scenario)
+            f=Farm(scenario); self.assertTrue(any(c['moisture']<c['trigger'] for c in f.cells),scenario)
             first=next((t for t in range(1,13) if f.advance(1) and f.last),None)
             self.assertIsNotNone(first,scenario); self.assertLessEqual(first,8,scenario)   # agents act within 2 s at normal speed
     # --- water supply ---
@@ -351,10 +354,10 @@ class EngineTests(unittest.TestCase):
         self.assertLess(cfg.tank_capacity_litres,cfg.supply_litres_per_day*1.5)        # a buffer, not a reservoir
     def test_normal_day_balances_and_heatwave_does_not(self):
         env=replace(EnvironmentConfig(),rain_chance=0,seasonal_swing_c=0)
-        f=Farm('healthy',env=env); f.advance(48)
+        f=Farm('healthy',env=env,crops={}); f.advance(48)
         e0=f.evaporated; f.advance(48); day=f.evaporated-e0
         self.assertAlmostEqual(day,f.config.supply_litres_per_day,delta=.05*day)           # a normal day: use ~ supply
-        h=Farm('healthy',env=env); h.advance(48); h.trigger('heatwave')
+        h=Farm('healthy',env=env,crops={}); h.advance(48); h.trigger('heatwave')
         e0=h.evaporated; h.advance(48); hot=h.evaporated-e0
         self.assertGreater(hot,1.1*h.config.supply_litres_per_day)                       # a heatwave day needs more
     def test_inflow_capacity_and_pump_failure(self):
@@ -379,7 +382,7 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(any(r['status']=='adjusted' for r in s.logs))                          # the Manager rations
         self.assertFalse(any(c['moisture']<s.config.critical for c in s.cells))                # without collapse
     def test_soil_water_balance(self):
-        soil=lambda f:sum(c['moisture'] for c in f.cells)*f.config.litres_per_point
+        soil=lambda f:sum(c['moisture']*c['litres_per_point'] for c in f.cells)
         f=Farm(env=replace(EnvironmentConfig(),rain_chance=.2)); start=soil(f)   # rain on, no irrigation early on
         f.advance(3); self.assertEqual(f.used,0); self.assertGreater(f.rain_kept,0)
         self.assertAlmostEqual(soil(f)-start,f.rain_kept-f.evaporated,delta=1e-6)   # closes exactly without irrigation

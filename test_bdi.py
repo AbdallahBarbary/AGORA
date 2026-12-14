@@ -100,7 +100,7 @@ class BDIFarmTests(unittest.TestCase):
                 alone, shared = self.farm(), self.farm()
                 for farm in (alone, shared):
                     for cell in farm.cells:
-                        cell['moisture'] = 45 if cell['id'] == plot else 80
+                        cell['moisture'] = cell['trigger'] - 15 if cell['id'] == plot else 80
                 for cell in shared.cells:
                     if cell['zone'] == peer:
                         cell['moisture'] = 18
@@ -147,7 +147,7 @@ class BDIFarmTests(unittest.TestCase):
         hot.trigger('heatwave')
         for farm in (typical, hot):
             farm.tick = 720 // farm.config.tick_minutes
-            farm.cells[0]['moisture'] = 60.60   # just above the stress line: only the hot forecast drops below it
+            farm.cells[0]['moisture'] = 60.68   # just above the stress line: only the hot forecast drops below it
             farm.step()
         cool_plan, warm_plan = [farm.assessments['N-01'] for farm in (typical, hot)]
         self.assertEqual(cool_plan['reading'], warm_plan['reading'])

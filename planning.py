@@ -67,21 +67,34 @@ class IrrigationPlanner:
             available = min(config.tank_capacity_litres, tank + inflow) if offset else tank
             wanted = []
             for request in pending:
+                if offset:
+                    request.pop('current_cap', None)
                 priority, amount = request['priority'], request['amount']
                 if look_ahead and priority == 'normal':
                     projected = levels[request['cell']] + request['rate'] * (slots - offset)
-                    if projected < config.critical:
+                    if projected < request.get('critical', config.critical):
                         priority = 'critical'
                     else:
                         amount /= slots - offset
-                wanted.append(dict(request, priority=priority, amount=amount))
+                proposal = dict(request, priority=priority, amount=amount)
+                if 'minimum_dose' in request:
+                    level = levels[request['cell']]
+                    forecast = max(0.0, level + request['rate'] * 2)
+                    loss = max(0.0, -request['rate'])
+                    trigger = request['trigger']
+                    proposal.update(level=level, forecast=forecast,
+                                    priority='critical' if min(level, forecast) < request['critical'] else priority,
+                                    minimum_dose=min(amount, max(0, trigger + loss - forecast) * request['litres_per_point']),
+                                    stress=max(0, (trigger - min(level, forecast)) / trigger),
+                                    deadline_cycles=0 if level <= trigger else ((level - trigger) / loss if loss > 1e-8 else None))
+                wanted.append(proposal)
             doses = {cell: litres for cell, litres in allocate(wanted, available, config).items() if litres > EPSILON}
             tank = max(0.0, available - sum(doses.values()))
             for request in pending:
                 cell = request['cell']
                 dose = doses.get(cell, 0.0)
                 request['amount'] = max(0.0, request['amount'] - dose)
-                levels[cell] = projected_moisture(levels[cell], dose, request['rate'], config.litres_per_point)
+                levels[cell] = projected_moisture(levels[cell], dose, request['rate'], request.get('litres_per_point', config.litres_per_point))
             schedule.append(doses)
         return schedule
 
@@ -96,6 +109,8 @@ class IrrigationPlanner:
             for cell, litres in doses.items():
                 if cell not in remaining or litres > min(remaining[cell], config.plot_budget) + EPSILON:
                     return False
+                if offset == 0 and litres > plots[cell].get('current_cap', config.plot_budget) + EPSILON:
+                    return False
                 remaining[cell] -= litres
             tank -= sum(doses.values())
         return True
@@ -109,7 +124,7 @@ class IrrigationPlanner:
             water += sum(doses.values())
             for cell, request in plots.items():
                 moisture[cell] = projected_moisture(moisture[cell], doses.get(cell, 0.0),
-                                                    request['rate'], config.litres_per_point)
-                critical += max(0.0, config.critical - moisture[cell]) ** 2
-                dry += max(0.0, config.trigger - moisture[cell]) ** 2
+                                                    request['rate'], request.get('litres_per_point', config.litres_per_point))
+                critical += (max(0.0, request.get('critical', config.critical) - moisture[cell]) / request.get('critical', config.critical)) ** 2
+                dry += (max(0.0, request.get('trigger', config.trigger) - moisture[cell]) / request.get('trigger', config.trigger)) ** 2
         return critical, dry, water

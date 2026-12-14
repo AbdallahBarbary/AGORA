@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AGORA · RFID pots</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/pots.css">
+</head>
+<body>
+<header class="topbar"><div class="wrap topbar-in">
+  <strong class="brand-name">AGORA</strong><a href="/">← Field simulation</a>
+  <span id="mode">Sample readings</span>
+</div></header>
+<main class="wrap page">
+  <div class="card-head"><div>
+    <h1>RFID pots</h1>
+    <p id="connection" role="status" class="soft">Practice with sample data. Pumps are disabled.</p>
+  </div><button class="btn primary" id="connect">Connect Uno</button></div>
+
+  <section class="card" id="tags" hidden>
+    <h2>Scan a pot</h2>
+    <p class="soft">Choose the station, click Tag ID and tap the pot tag. For a new tag, select its crop to register it. Rescan after every move. Try a made-up number in preview.</p>
+    <form class="ctl-row" id="scan">
+      <label>Station <select id="station"></select></label>
+      <label>Tag ID <input id="uid" maxlength="32" autocomplete="off" required></label>
+      <label>New tag only <select id="register"></select></label>
+      <button class="btn" type="submit">Assign tag</button>
+      <button class="btn" type="button" id="remove">Clear station</button>
+    </form>
+    <p id="scan-result" role="status"></p>
+  </section>
+  <section class="card" id="manager-pots">
+    <div class="card-head"><h2>Water manager</h2><span class="soft" id="tank"></span></div>
+    <div class="ctl-row">
+      <strong id="priority" role="status">Checking pots…</strong>
+      <label>Available this round <input id="budget" type="number" min="0" max="40" step="1" value="10"> mL</label>
+    </div>
+    <div class="ctl-row" id="pump-controls" hidden>
+      <button class="btn" id="stop">Stop pump</button>
+      <span id="permit" class="soft"></span>
+    </div>
+    <p id="feedback" role="status"></p>
+    <button class="btn" id="review" hidden>I inspected the pump and tube</button>
+    <details class="disclosure" id="setup"><summary>Relay setup</summary><p>Use AgoraRelay with an active-LOW board only. The float checks for low water. Calibrate each probe and measure pump flow with a cup. One supervised pulse runs for 0.2–2 seconds. Wait five minutes before repeating. Volumes are estimates.</p>
+    </details>
+  </section>
+
+  <div id="pots"></div>
+  <details class="card disclosure" id="camera"><summary>Optional leaf colour check</summary>
+    <div id="vision"></div>
+  </details>
+  <div class="card soft">
+    <h2>What the readings mean</h2>
+    <p>Moisture is relative to your calibrated dry and drained references. Crop stress lines come from the field model and are starting estimates for pots. A one-hour projection needs at least three readings over 15 minutes and a clear drying trend.</p>
+    <p>Water stress, measured soil pH, electrical conductivity and leaf colour give separate clues. They cannot diagnose a disease or establish overall soil health. Calibration settings and test logs stay in this browser.</p>
+  </div>
+</main>
+<script src="/pot-vision.js"></script>
+<script src="/pots.js"></script>
+</body></html>

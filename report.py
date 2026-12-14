@@ -96,7 +96,7 @@ def _table(rows, widths, header=True, font_size=7.5):
     return t
 
 
-def _moisture_chart(history, zones, config, styles):
+def _moisture_chart(history, zones, config, styles, profiles=()):
     width, height = 174 * mm, 62 * mm
     d = Drawing(width, height)
     left, right, top, bottom = 38, width - 14, height - 18, 28
@@ -115,7 +115,10 @@ def _moisture_chart(history, zones, config, styles):
         d.add(Line(left, y, right, y, strokeColor=GRID, strokeWidth=.45))
         d.add(String(left - 7, y - 2, str(value), fontName='Helvetica', fontSize=7,
                      fillColor=MUTED, textAnchor='end'))
-    for value, color, label in ((config['critical'], RED, 'Critical'), (config['trigger'], GOLD, 'Irrigation')):
+    lines = [(z['trigger'], ZONE_COLORS[i % len(ZONE_COLORS)], z['crop']) for i, z in enumerate(profiles) if 'crop' in z]
+    if not lines:
+        lines = [(config['critical'], RED, 'Critical'), (config['trigger'], GOLD, 'Irrigation')]
+    for value, color, label in lines:
         y = Y(value)
         d.add(Line(left, y, right, y, strokeColor=color, strokeWidth=.9, strokeDashArray=[3, 2]))
         d.add(String(right - 2, y + 3, f'{label} {value:g}%', fontName='Helvetica-Bold',
@@ -184,7 +187,7 @@ def _recommendations(state):
         out.append('Run the simulation before exporting if you want cycle-level results in this report.')
     if capacity and tank / capacity < .2:
         out.append('The tank ended below 20% of capacity. Review whether the modeled water supply and storage buffer match the intended farm.')
-    critical = [c for c in state.get('cells', []) if c.get('moisture', 100) < cfg.get('critical', 0)]
+    critical = [c for c in state.get('cells', []) if c.get('moisture', 100) < c.get('critical', cfg.get('critical', 0))]
     if critical:
         zones = sorted({c.get('zone', '') for c in critical})
         out.append(f'{len(critical)} plots ended below the configured critical threshold. Review plots in {", ".join(zones)} and check sensor and water-allocation assumptions.')
@@ -215,6 +218,12 @@ def _key_settings(state, styles):
         ('Forecast horizon', f"{_num(agents.get('forecast_minutes', 0))} min"),
         ('Base drying rate', f"{_num(env.get('base_drying_rate', 0), 3)} points/cycle"),
     ]
+    if state.get('simulation_model') in ('mixed-crop-v1', 'mixed-crop-fao56'):
+        pairs = [p for p in pairs if p[0] not in ('Irrigation line', 'Critical line', 'Water per moisture point')]
+        pairs += [(z['crop'], f"Stress {z['trigger']:g}%; critical {z['critical']:g}%; {z['litres_per_point']:g} L/point") for z in state['zones']]
+    if state.get('simulation_model') == 'mixed-crop-fao56':
+        pairs = [p for p in pairs if p[0] != 'Base drying rate']
+        pairs += [(z['crop'] + ' demand', f"Kc {z['kc']:.3f}, {z['etc_mm_day']:.2f} mm/day") for z in state['zones'] if 'kc' in z]
     rows = []
     for i in range(0, len(pairs), 2):
         left = pairs[i]; right = pairs[i + 1] if i + 1 < len(pairs) else ('', '')
@@ -285,7 +294,7 @@ def build_report(state, timezone_name=None):
     scenario = state.get('scenarios', {}).get(state.get('scenario'), state.get('scenario', 'Unknown'))
     cells = state.get('cells', []); zones = state.get('zones', [])
     average = sum(float(c.get('moisture', 0)) for c in cells) / max(1, len(cells))
-    critical_n = sum(float(c.get('moisture', 100)) < float(cfg.get('critical', 0)) for c in cells)
+    critical_n = sum(float(c.get('moisture', 100)) < float(c.get('critical', cfg.get('critical', 0))) for c in cells)
     requests = state.get('requests', [])
     counts = {s: sum(r.get('status') == s for r in requests) for s in ('approved', 'adjusted', 'rejected')}
     capacity = float(state.get('capacity') or 0)
@@ -321,8 +330,8 @@ def build_report(state, timezone_name=None):
         ('Evaporation', _litres(state.get('evaporated', 0)), GOLD),
     ]
     story += [_metric_grid(metrics, doc.width, styles), Paragraph('Moisture by zone', styles['h1']),
-              Paragraph('Dashed lines mark the configured critical and irrigation thresholds.', styles['small'])]
-    story.extend(_moisture_chart(state.get('zone_history', []), state.get('zone_names', []), cfg, styles))
+              Paragraph('Dashed lines mark crop stress thresholds; crops sharing a threshold overlap.', styles['small'])]
+    story.extend(_moisture_chart(state.get('zone_history', []), state.get('zone_names', []), cfg, styles, state.get('zones', [])))
     story += [Paragraph('Recent water requests by zone', styles['h1']),
               Paragraph('Totals across up to 500 decision records retained by the app.', styles['small']),
               _zone_bar_chart(zones, state.get('logs', []))]
@@ -330,6 +339,7 @@ def build_report(state, timezone_name=None):
     assessment = state.get('assessment')
     if assessment:
         assessment_text = assessment.get('message') or f"Farm assessment: {assessment.get('level', 'unknown')}"
+        assessment_text += ' ' + assessment.get('allocation_policy', '')
         shortage = assessment.get('shortage') or {}
         if shortage.get('message'):
             assessment_text += ' ' + shortage['message']
