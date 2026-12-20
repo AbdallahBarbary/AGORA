@@ -103,7 +103,9 @@ function automatic() {
 function assign(i, uid) {
   const p = settings.pots[i];
   assigned[i] = uid;
-  if (p.tag !== uid) {
+  // A different pot at this station needs recalibrating (RELAY.md). Clearing the
+  // station or a failed scan (uid '') keeps the calibration for when the pot returns.
+  if (uid && p.tag !== uid) {
     p.tag = uid;
     p.dry = p.wet = p.capacity_ml = null;
     delete p.response;
@@ -165,10 +167,34 @@ function initReader() {
   el('scan').onsubmit = e => { e.preventDefault(); update(false); };
   el('remove').onclick = () => update(true);
 }
+// The Uno reported a reading after our command without starting the pump, so no water
+// ran (for example it had moved on to a newer reading, or its own pause had not ended).
+// Undo the bookkeeping and allow a retry, but lock after three refusals in a row.
+const MAX_REFUSALS = 3;
+function notStarted() {
+  const p = job;
+  job = null;
+  const pot = settings.pots[p.i], tag = settings.registry[assigned[p.i]];
+  if (p.undo.potLast === undefined) delete pot.last_water_s; else pot.last_water_s = p.undo.potLast;
+  if (tag) { if (p.undo.tagLast === undefined) delete tag.last; else tag.last = p.undo.tagLast; }
+  if (p.undo.response === undefined) delete pot.response; else pot.response = p.undo.response;
+  spent = Math.max(0, spent - p.amount);
+  roundStart = p.undo.roundStart;
+  refusals++;
+  settings.locked = refusals >= MAX_REFUSALS;
+  write('STOP');
+  record(p.i,p.reason+' · Not started by the Uno · no water'+
+    (settings.locked ? ' · refused '+MAX_REFUSALS+' times in a row, check the Uno before retrying' : ''));
+  el('feedback').textContent = positions[p.i] + (settings.locked ?
+    ' · the Uno refused '+MAX_REFUSALS+' pulses in a row. Check the float, probe and USB before continuing.' :
+    ' · the Uno did not start this pulse, so no water ran. AGORA will try again.');
+  settle(); save(); controls();
+}
 function endPulse(ok) {
   const p = job;
   if (!p) return;
   job = null;
+  refusals = 0;
   settings.locked = !ok;
   record(p.i,p.reason+' · '+(ok ? 'Pump ran '+p.ms+' ms · estimated '+ml(p.amount) : 'Interrupted · volume unknown'));
   el('feedback').textContent = positions[p.i] + (ok ?
@@ -271,6 +297,21 @@ function soilTrend(tests) {
     ' mS/cm. Experimental estimate only. Repeat the test before acting.';
 }
 
+// Judge the rise against what the dose should cause. A dose too small to measure is
+// recorded as inconclusive instead of locking the pumps. Older records without an
+// expected rise keep the original 2-point rule.
+const MEASURABLE_RISE = 2;
+function followUp(check) {
+  const change = check.after - check.before, expected = check.expected;
+  if (!Number.isFinite(expected)) return change >= MEASURABLE_RISE ? 'rose' : 'weak';
+  if (expected < MEASURABLE_RISE) return change >= expected / 2 ? 'rose' : 'small';
+  return change >= Math.max(1, expected / 2) ? 'rose' : 'weak';
+}
+const FOLLOW_UP = {
+  rose: [' · moisture rose', 'Moisture rose at this probe.'],
+  weak: [' · inspect before retrying', 'No clear rise. Check the tube and sensor before repeating.'],
+  small: [' · dose too small to measure, no lock', 'The dose was too small to measure reliably at this probe.'],
+};
 function showResponse(i, row) {
   const p = settings.pots[i], check = p.response;
   if (!check || check.crop !== row.crop) return '';
@@ -278,8 +319,10 @@ function showResponse(i, row) {
   if (age < 300) return 'Waiting for water to soak in. Check again in ' + Math.ceil((300-age)/60) + ' min.';
   if (check.after == null && age <= 900 && row.level != null) {
     check.after = row.level;
-    if (check.after - check.before < 2) settings.locked = true;
-    record(i,'Follow-up '+pct(check.before)+' → '+pct(check.after)+(settings.locked ? ' · inspect before retrying' : ' · moisture rose'));
+    const verdict = followUp(check);
+    if (verdict === 'weak') settings.locked = true;
+    record(i,'Follow-up '+pct(check.before)+' → '+pct(check.after)+
+      (Number.isFinite(check.expected) ? ' (expected +'+check.expected.toFixed(1)+')' : '')+FOLLOW_UP[verdict][0]);
     save();
   }
   if (check.after == null && !check.missed) {
@@ -288,9 +331,7 @@ function showResponse(i, row) {
     record(i,'Missing follow-up · inspect before retrying');
   }
   if (check.after == null) return 'No valid follow-up reading in the 5–15 minute window.';
-  const change = check.after - check.before;
-  return 'Last pulse · ' + pct(check.before) + ' → ' + pct(check.after) + ' · ' +
-    (change >= 2 ? 'Moisture rose at this probe.' : 'No clear rise. Check the tube and sensor before repeating.');
+  return 'Last pulse · ' + pct(check.before) + ' → ' + pct(check.after) + ' · ' + FOLLOW_UP[followUp(check)][1];
 }
 function showDecision(result) {
   result.pots.forEach((p,i) => {
@@ -348,7 +389,7 @@ async function assess() {
     if (seq !== generation) return;
     showDecision(result);
     advice = {result,pots,time:Date.now()};
-    if (!preview && plan()) startPulse();
+    pulseOnNextFrame = !preview && !!plan();   // sent from receive() when the next reading arrives
     controls();
   } catch {
     if (seq === generation) el('priority').textContent = 'Manager unavailable. Check the local server.';
@@ -357,16 +398,31 @@ async function assess() {
 
 // The browser may authorize one pulse only. The board independently checks
 // the float switch, cooldown, sequence and maximum time.
-function plan() {
-  if (!serial || !frame || Date.now()-frame.time > 900 || job || frame.running || settings.locked || document.hidden) return null;
+// The Uno accepts a pulse only while the reading it names is still its latest
+// (a new one every 250 ms), so a pulse is sent straight after a fresh reading.
+const FRESH_FRAME_MS = 60;
+// The page and the Uno time the 5-minute wait separately. Wait 10 s longer here so
+// the Uno's own wait has ended (whole-second timestamps, a slightly slow clock).
+const REPEAT_WAIT_MS = 310000;
+let holdNote = '', pulseOnNextFrame = false, refusals = 0;
+function plan(fresh = false) {
+  holdNote = '';
+  if (!serial || !frame || Date.now()-frame.time > (fresh ? FRESH_FRAME_MS : 900) || job || frame.running || settings.locked || document.hidden) return null;
   const i = advice?.result.next;
   if (i == null || !frame.wet || Date.now()-advice.time > 2500) return null;
   const p = advice.pots[i], rate = settings.pots[i].rate;
   if (Math.abs(frame.raw[i]-p.raw) > 3 || frame.raw[i] < Math.min(p.dry,p.wet) ||
       frame.raw[i] > Math.max(p.dry,p.wet) || frame.raw[i] <= 0 || frame.raw[i] >= 1023 ||
       el('crop'+i).value !== p.crop || !Number.isFinite(rate) || rate < 0.2 || rate > 60) return null;
+  const last = 1000*Math.max(settings.pots[i].last_water_s || 0, settings.registry[assigned[i]]?.last || 0);
+  if (Date.now()-last < REPEAT_WAIT_MS) {
+    holdNote = positions[i]+' · waiting a few more seconds for the Uno’s 5-minute pause.';
+    return null;
+  }
   const dose = Math.min(advice.result.pots[i].allocated_ml, budget(), 10);
   const ms = Math.min(2000, Math.floor(1000*dose/rate));
+  if (ms < 200 && dose > 0) holdNote = positions[i]+' · '+ml(dose)+' is less than this pump’s shortest pulse ('+
+    ml(rate*.2)+'). Pump stays off.';
   if (el('uid').value || !assigned[i] || ms < 200 || !automatic()) return null;
   return {i,ms,amount:ms*rate/1000};
 }
@@ -383,7 +439,7 @@ function controls() {
   el('permit').textContent = job ? 'Checking pulse…' :
     settings.locked ? 'Check the last pulse before continuing.' :
     paused ? 'Paused' : !frame?.wet ? 'Low water or disconnected float. Pumps off.' :
-      !automatic() ? 'Waiting for setup to finish.' : 'Automatic · monitoring calibrated stations';
+      !automatic() ? 'Waiting for setup to finish.' : holdNote || 'Automatic · monitoring calibrated stations';
 }
 function write(command) {
   const link = serial;
@@ -399,15 +455,20 @@ function stop(message) {
   controls();
 }
 function startPulse() {
-  const p = plan();
+  const p = plan(true);
   if (!p) return;
   const row = advice.result.pots[p.i];
   const adviceReason = pct(row.level)+' vs '+pct(row.trigger)+' stress line · '+row.status+' · requested '+ml(row.requested_ml)+' · allocated '+ml(row.allocated_ml);
+  // Kept so a pulse the Uno never starts can be undone without a lock.
+  const undo = {potLast:settings.pots[p.i].last_water_s, tagLast:settings.registry[assigned[p.i]].last,
+                response:settings.pots[p.i].response, roundStart};
   settings.locked = true;
   settings.pots[p.i].last_water_s = now();
   settings.registry[assigned[p.i]].last = now();
   settle();
-  settings.pots[p.i].response = {crop:advice.pots[p.i].crop,before:advice.result.pots[p.i].level};
+  // Expected rise in moisture points from the estimated volume and this pot's calibrated span.
+  settings.pots[p.i].response = {crop:advice.pots[p.i].crop,before:advice.result.pots[p.i].level,
+                                 expected:100*p.amount/advice.pots[p.i].capacity_ml};
   if (!save()) { controls(); return; }
   history[p.i] = [];
   job = {...p, start:Date.now(),
@@ -418,6 +479,8 @@ function startPulse() {
   spent += p.amount;
   job.token = frame.id;
   job.reason = adviceReason;
+  job.undo = undo;
+  job.started = false;
   el('feedback').textContent = 'Requested a pulse at '+positions[p.i]+'. Watch the outlet.';
   write('PULSE ' + frame.id + ' ' + (p.i+1) + ' ' + p.ms);
   controls();
@@ -461,9 +524,13 @@ function receive(line) {
   el('tank').textContent = f.wet ? 'Water above float' : 'Water low or float disconnected';
   if (!f.wet) settle();
   if (job) {
-    if (!f.wet || Date.now()-job.start > job.ms+900 || (f.running && f.running !== job.i+1)) stop('Pulse interrupted.');
+    if (f.running === job.i+1) job.started = true;
+    // A pump that started is either still running in this reading or already sent END.
+    if (!job.started && !f.running && f.id !== job.token) notStarted();
+    else if (!f.wet || Date.now()-job.start > job.ms+900 || (f.running && f.running !== job.i+1)) stop('Pulse interrupted.');
     else if (f.running) write('KEEP');
   } else if (first) assess();
+  else if (pulseOnNextFrame) { pulseOnNextFrame = false; startPulse(); }
   controls();
 }
 async function disconnect(link) {

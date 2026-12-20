@@ -17,6 +17,7 @@ SOAK_SECONDS = 300
 MIN_SPAN_ADC = 50
 MAX_HISTORY = 512
 HOUR = 3600
+WET_MARGIN = 10   # percentage points of the calibrated span accepted past the wet reference
 
 
 def _number(value, low, high):
@@ -29,9 +30,16 @@ def _adc(value):
 
 
 def _level(raw, dry, wet):
-    if not _adc(raw) or raw in (0, 1023) or not min(dry, wet) <= raw <= max(dry, wet):
+    if not _adc(raw) or raw in (0, 1023):
         raise ValueError('Check probe and calibration range')
-    return 100 * (raw - dry) / (wet - dry)
+    level = 100 * (raw - dry) / (wet - dry) + 0.0   # + 0.0 turns -0.0 into 0.0
+    # Soil just after watering can read a little wetter than the drained reference.
+    # Treat a small overshoot as fully wet. The dry side stays strict.
+    if 100 < level <= 100 + WET_MARGIN:
+        return 100.0
+    if not 0 <= level <= 100:
+        raise ValueError('Check probe and calibration range')
+    return level
 
 
 def _drying_rate(history, now, current, dry, wet, last_water):

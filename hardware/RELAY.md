@@ -28,7 +28,7 @@ Have the lab verify the normally open contacts and the cutoff. With the hose in 
 
 ## 6 Automatic dosing
 
-After setup, leave the input field. AGORA automatically sends eligible doses after a four-second settling period. The shared budget renews five minutes after the first pulse. Pause / stop interrupts watering. The last 50 results are saved in this browser. A missing or weak follow-up requires inspection before repeating. AGORA limits a pulse to 0.2–2 seconds and at most 10 estimated mL. If the dose is too small, the pump stays off. Use the power cutoff if flow continues. Check the soil again in five minutes.
+After setup, leave the input field. AGORA automatically sends eligible doses after a four-second settling period. The shared budget renews five minutes after the first pulse. Pause / stop interrupts watering. The last 50 results are saved in this browser. A missing follow-up, or a rise well below what the dose should cause, requires inspection before repeating. A dose too small to measure is logged as inconclusive and does not lock. If the Uno does not start a pulse, no water is counted and AGORA retries; three refusals in a row require inspection. AGORA limits a pulse to 0.2–2 seconds and at most 10 estimated mL. If the dose is too small, the pump stays off. Use the power cutoff if flow continues. Check the soil again in five minutes.
 
 ## 7 Show the TA
 
@@ -40,6 +40,6 @@ USB reader to laptop, USB Uno to laptop. Four 5 V capacitive probes to A0–A3 w
 
 ## Limits
 
-A single keyboard scanner requires manual selection and rescanning. Keep tags on the same plants. Live registration and cooldown records are local to the browser. Preview scans are temporary. A float only indicates whether water is available. Dose estimates use measured 0.2–60 mL/s flow and a timed relay pulse. Check for siphoning after stopping. Firmware blocks repeat pulses for five minutes on that line. The dashboard also checks the tag cooldown. A follow-up probe reading checks for change at 5–15 minutes. Keep the tab open. The optional soil chemistry log and leaf photo comparison are indicators only.
+A single keyboard scanner requires manual selection and rescanning. Keep tags on the same plants. Live registration and cooldown records are local to the browser. Preview scans are temporary. A float only indicates whether water is available. Dose estimates use measured 0.2–60 mL/s flow and a timed relay pulse. Check for siphoning after stopping. Firmware blocks repeat pulses for five minutes on that line. The dashboard waits an extra 10 seconds and also checks the tag cooldown. Clearing a station or a failed scan keeps its calibration; a different tag at the station still needs recalibrating. A follow-up probe reading checks for change at 5–15 minutes. Keep the tab open. The optional soil chemistry log and leaf photo comparison are indicators only.
 
-Run node hardware/test_relay.cjs with Playwright Core and Chromium for a simulated test. Real hardware requires bench checks.
+Run node hardware/test_relay.cjs and node hardware/test_pump_fixes.cjs with Playwright Core and Chromium for simulated tests. Real hardware requires bench checks.
