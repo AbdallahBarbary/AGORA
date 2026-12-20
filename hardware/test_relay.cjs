@@ -29,11 +29,14 @@ async function test() {
         async open() {
           this.readable = new ReadableStream({start(c) {
             send = line => c.enqueue(new TextEncoder().encode(line+'\r\n'));
+            // Reconnecting can deliver one frame from before the Uno resets.
+            send('RELAY 123 575 560 500 500 1 0');
             timer = setInterval(() => send('RELAY '+(++seq)+' 575 560 500 500 '+window.water+' '+active),250);
           },cancel(){clearInterval(timer);}});
           this.writable = new WritableStream({write(bytes){
             const s = new TextDecoder().decode(bytes).trim();
             window.sent.push(s);
+            if (s==='TAGUID') send(window.testTag ? 'TAG UID '+window.testTag : 'TAG MISSING');
             if (s.startsWith('PULSE ')) {
               const [,id,pin,ms] = s.split(' ');
               active = +pin;
@@ -88,6 +91,27 @@ async function test() {
     assert.match(await page.evaluate(()=>window.sent.find(s=>s.startsWith('PULSE'))),/^PULSE \d+ 2 400$/);
     await scan(1,'123456');
     assert.equal(await page.inputValue('#crop1'),'');
+    await page.click('#tag-read');
+    await page.waitForFunction(()=>document.querySelector('#tag-status').textContent.includes('Hold one'));
+    await page.evaluate(()=>window.testTag='599CBDDF');
+    await page.click('#tag-read');
+    await page.waitForFunction(()=>document.querySelector('#uid').value==='32');
+    assert.equal(await page.inputValue('#crop0'),'');
+    await scan(0,'32','Tomato');
+    assert.equal(await page.inputValue('#crop0'),'Tomato');
+    await page.click('#tag-read');
+    await page.waitForFunction(()=>document.querySelector('#tag-status').textContent.includes('Tomato'));
+    await page.evaluate(()=>window.testTag='00112233');
+    await page.fill('#uid','33');
+    page.once('dialog',dialog=>dialog.accept());
+    await page.click('#tag-link');
+    await page.waitForFunction(()=>document.querySelector('#tag-status').textContent.includes('Tag ID 33'));
+    await page.fill('#uid','');
+    await page.click('#tag-read');
+    await page.waitForFunction(()=>document.querySelector('#uid').value==='33');
+    assert.equal(await page.evaluate(()=>window.sent.some(s=>s.startsWith('TAGWRITE'))),false);
+    assert.equal(await page.evaluate(()=>paused),true);
+    assert.equal(await page.evaluate(()=>window.sent.filter(s=>s.startsWith('PULSE')).length),1);
     await page.click('#connect');
     assert.deepEqual(errors,[]);
     console.log('RFID, startup, float, pulse and unknown tag passed.');

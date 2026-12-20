@@ -24,7 +24,61 @@ function field(id, label, step = 'any') {
   return '<label>' + label + '<input type="number" id="' + id + '" step="' + step + '"></label>';
 }
 
-// One USB keyboard reader. A scan identifies a pot, never a pump command.
+// Physical tag access is separate from local pot assignment.
+let pendingTag = null;
+function finishTag(message) {
+  clearTimeout(pendingTag?.timer);
+  pendingTag = null;
+  el('tag-status').textContent = message;
+  controls();
+}
+// Local project defaults. Browser links override these without changing tag memory.
+const projectTags = {'599CBDDF':'32'};
+function requestTag(linking) {
+  if (!serial || !frame || job || frame.running || pendingTag) return;
+  const id = el('uid').value.trim().toUpperCase();
+  if (linking && !/^[A-Z0-9]{1,32}$/.test(id)) return finishTag('Enter 1–32 letters or digits in Tag ID.');
+  if (!paused) el('stop').click();
+  el('scan-result').textContent = '';
+  if (!linking) el('uid').value = '';
+  el('tag-status').textContent = 'Reading keychain…';
+  pendingTag = {linking,id,timer:setTimeout(()=>finishTag('No reply. Check the Uno has the UID sketch and read again.'),2500)};
+  controls();
+  write('TAGUID');
+}
+el('tag-read').onclick = () => requestTag(false);
+el('tag-link').onclick = () => requestTag(true);
+function tagReply(line) {
+  if (!pendingTag) return;
+  const match = /^TAG UID ([A-F0-9]{8}|[A-F0-9]{14}|[A-F0-9]{20})$/.exec(line.trim());
+  if (!match) {
+    return finishTag(({
+      MISSING:'Hold one tag flat on the reader and try again.',
+      READER:'Reader not detected. Check 3.3V, GND and SPI wiring with USB disconnected.',
+      BUSY:'Wait for the pump to stop.'
+    })[line.trim().split(' ')[1]] || 'No valid UID received. Try reading again.');
+  }
+  const uid = match[1];
+  const links = {...projectTags,...settings.tagLinks};
+  let id = links[uid] || uid;
+  if (pendingTag.linking) {
+    id = pendingTag.id;
+    if (Object.entries(links).some(([other,value])=>other!==uid && value===id))
+      return finishTag('That ID belongs to another keychain. Choose a different ID.');
+    if (!confirm('Link keychain '+uid+' to ID '+id+' in this browser? The keychain stays unchanged.'))
+      return finishTag('Link cancelled.');
+    const old = settings.tagLinks;
+    settings.tagLinks = {...old,[uid]:id};
+    if (!save()) {
+      settings.tagLinks = old;
+      return finishTag('Could not save this link in the browser.');
+    }
+  }
+  el('uid').value = id;
+  const crop = settings.registry[id]?.crop;
+  if (crop) el('register').value = '';
+  finishTag('Tag ID '+id+' · UID '+uid+(crop ? ' · '+crop : '')+'. Watering paused.');
+}
 const assigned = Array(4).fill('');
 let paused = false, readyAfter = 0, spent = 0, roundStart = 0;
 function settle() { readyAfter = Date.now()+4000; }
@@ -65,15 +119,15 @@ function initReader() {
   el('station').onchange = () => { el('uid').value=''; el('uid').focus(); };
   function update(clear) {
     settle();
-    if (job) return;
+    if (job || pendingTag) return;
     const i = Number(el('station').value);
     const uid = el('uid').value.trim().toUpperCase();
     const choice = el('register').value;
     const note = el('scan-result');
     const registry = preview ? practice : settings.registry;
-    if (!clear && !/^[A-Z0-9]{4,32}$/.test(uid)) {
+    if (!clear && !/^[A-Z0-9]{1,32}$/.test(uid)) {
       if (!preview) { assign(i,''); drawCards(); controls(); assess(); }
-      note.textContent = 'Scan a valid ID (4–32 letters or digits).'; return;
+      note.textContent = 'Scan a valid ID (1–32 letters or digits).'; return;
     }
     const found = registry[uid];
     if (!clear && (!found && !choice || found && choice && found.crop !== choice)) {
@@ -322,7 +376,9 @@ function controls() {
     input.disabled = !!job;
   });
   positions.forEach((_,i) => el('crop'+i).disabled = true);
-  document.querySelectorAll('#tags input,#tags select,#tags button').forEach(node => node.disabled = !!job);
+  document.querySelectorAll('#tags input,#tags select,#tags button').forEach(node => node.disabled = !!job || !!pendingTag);
+  el('tag-read').disabled = el('tag-link').disabled = !serial || !frame || !!frame.running || !!job || !!pendingTag;
+  el('stop').disabled = !!pendingTag && paused;
   el('review').hidden = !settings.locked || !!job;
   el('permit').textContent = job ? 'Checking pulse…' :
     settings.locked ? 'Check the last pulse before continuing.' :
@@ -388,6 +444,7 @@ function parseFrame(line) {
   return {id,raw,wet,running,time:Date.now()};
 }
 function receive(line) {
+  if (line.startsWith('TAG ')) return tagReply(line);
   if (job && line.startsWith('END ')) {
     const [_,token,pin,result] = line.trim().split(' ');
     if (+token === job.token && +pin === job.i+1) endPulse(result === 'OK');
@@ -414,6 +471,7 @@ async function disconnect(link) {
   stop('USB connection lost.');
   serial = null;
   frame = advice = null;
+  finishTag('Disconnected. Reconnect and read the tag to check its contents.');
   generation++;
   el('connect').disabled = true;
   el('mode').classList.remove('live');
@@ -447,6 +505,7 @@ el('connect').onclick = async () => {
   preview = false;
   assigned.fill('');
   el('scan').reset();
+  el('tag-status').textContent = 'Hold one keychain on the reader and click Read tag. To give it a local ID, enter the ID and click Link ID.';
   settle();
   el('scan-result').textContent = 'Scan the real pots now.';
   generation++;
@@ -454,7 +513,7 @@ el('connect').onclick = async () => {
   history = positions.map(() => []);
   el('connect').disabled = false;
   el('connect').textContent = 'Disconnect';
-  el('connection').textContent = 'Waiting for the matching sketch…';
+  el('connection').textContent = 'Waiting for the Uno to start…';
   el('mode').textContent = 'Connecting';
   el('tank').textContent = el('priority').textContent = '';
   drawCards(); controls();
@@ -468,7 +527,11 @@ el('connect').onclick = async () => {
       const lines = buffer.split('\n');
       buffer = lines.pop();
       if (buffer.length > 128) break;
-      for (const line of lines) receive(line);
+      // The Uno can send old frame IDs before opening USB serial resets it.
+      // Drain those bytes during startup so the reset starts a fresh sequence.
+      if (Date.now()-link.start >= 1800) {
+        for (const line of lines) receive(line);
+      }
     }
   } finally { await disconnect(link); }
 };

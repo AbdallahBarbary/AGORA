@@ -8,11 +8,15 @@ Use four draining pots with separate saucers on a 60 × 60 cm base. Put tomato a
 
 ## 2 Load the Uno with motor power disconnected
 
-Upload hardware/AgoraRelay/AgoraRelay.ino in Arduino IDE. Close Serial Monitor. From the project folder run python server.py and open http://127.0.0.1:8765/relay in desktop Chrome or Edge. Plug in the USB reader separately. Select Connect Uno.
+Install MFRC522 1.4.12 via Library Manager. Close Serial Monitor and disconnect the dashboard. To reproduce the tested build, run `arduino-cli compile --build-property "compiler.cpp.extra_flags=-DMFRC522_SPICLOCK=250000u" --fqbn arduino:avr:uno --upload -p COM5 hardware/AgoraRelay` with the correct port and motor power disconnected.
+
+From the project folder run python server.py and open http://127.0.0.1:8765/relay in desktop Chrome or Edge. Select Connect Uno.
 
 ## 3 Register four tags
 
-Attach one 125 kHz tag per pot. Choose a station and crop, click Tag ID, then scan. Press Assign tag if the reader does not send Enter. Later, use Look up tag. Scan again after moving pots or reconnecting. A tag identifies the registered pot, so update the tag if you change plants.
+For RC522 use one dedicated 13.56 MHz MIFARE Classic 1K or 4K tag per pot. With power disconnected, wire 3.3V and common GND, MISO to D12, and use 5V to 3.3V level shifting for D9 → RST, D10 → SDA, D11 → MOSI and D13 → SCK. Leave IRQ open.
+
+Hold one keychain on the RC522 and click Read tag. The Uno reads only the factory UID. The project maps the original blue keychain to ID 32. Other tags display their UID by default. To give a tag a local ID, enter a unique ID (1–32 letters or digits), click Link ID and confirm. Browser links override the project defaults. Choose a station and crop for a new ID or Look up tag for an existing one, then click Assign tag. Crop records stay in the browser. Reading pauses watering. Rescan after moving pots or reconnecting. Check all stations before resuming. A separate USB keyboard scanner can still enter IDs directly.
 
 ## 4 Calibrate the soil probes
 

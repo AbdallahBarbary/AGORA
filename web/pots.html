@@ -20,7 +20,7 @@
 
   <section class="card" id="tags" hidden>
     <h2>Scan a pot</h2>
-    <p class="soft">Choose the station, click Tag ID and tap the pot tag. For a new tag, select its crop to register it. Rescan after every move. Try a made-up number in preview.</p>
+    <p class="soft">Choose a station. Read a tag or enter its ID, then select a crop for a new tag and click Assign tag. Rescan after moving a pot.</p>
     <form class="ctl-row" id="scan">
       <label>Station <select id="station"></select></label>
       <label>Tag ID <input id="uid" maxlength="32" autocomplete="off" required></label>
@@ -28,6 +28,12 @@
       <button class="btn" type="submit">Assign tag</button>
       <button class="btn" type="button" id="remove">Clear station</button>
     </form>
+    <div class="ctl-row">
+      <button class="btn" id="tag-read" disabled>Read tag</button>
+      <button class="btn" id="tag-link" disabled>Link ID</button>
+      <span class="soft">RC522 · Scanning pauses watering. Links are stored locally and leave the keychain unchanged.</span>
+    </div>
+    <p class="soft" id="tag-status" role="status">Connect the Uno to read a keychain.</p>
     <p id="scan-result" role="status"></p>
   </section>
   <section class="card" id="manager-pots">

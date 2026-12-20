@@ -2,6 +2,9 @@
 // D2..D5 external 10k pull-ups. D8 float closed to GND when water is available.
 // A0..A3 external 100k pull-downs. Read RELAY.md before applying motor power.
 #include <avr/wdt.h>
+#include <SPI.h>
+#include <MFRC522.h>
+MFRC522 reader(10, 9);
 const byte pump[] = {2,3,4,5};
 const byte floatPin = 8;
 unsigned long started[4], lastFrame, lastKeep;
@@ -21,6 +24,8 @@ void setup() {
   }
   pinMode(floatPin,INPUT_PULLUP);
   Serial.begin(115200);
+  SPI.begin();
+  reader.PCD_Init();
   wdt_enable(WDTO_1S);
 }
 
@@ -51,7 +56,36 @@ void report() {
   Serial.print(' '); Serial.println(running);
 }
 
+// Read only the factory UID. No tag memory access is needed.
+void scanUid() {
+  if (running) { Serial.println(F("TAG BUSY")); return; }
+  permitted = false;
+  byte version = reader.PCD_ReadRegister(MFRC522::VersionReg);
+  if (!version || version == 255) {
+    reader.PCD_Init();
+    version = reader.PCD_ReadRegister(MFRC522::VersionReg);
+    if (!version || version == 255) { Serial.println(F("TAG READER")); return; }
+  }
+  byte atqa[2], size = sizeof(atqa);
+  if (reader.PICC_WakeupA(atqa,&size) != MFRC522::STATUS_OK || !reader.PICC_ReadCardSerial()) {
+    reader.PCD_AntennaOff();
+    delay(25);
+    reader.PCD_AntennaOn();
+    delay(15);
+    Serial.println(F("TAG MISSING")); return;
+  }
+  Serial.print(F("TAG UID "));
+  for (byte i=0; i<reader.uid.size; ++i) {
+    byte b = reader.uid.uidByte[i];
+    if (b < 16) Serial.print('0');
+    Serial.print(b,HEX);
+  }
+  Serial.println();
+  reader.PICC_HaltA();
+}
+
 void command(char *line) {
+  if (!strcmp(line,"TAGUID")) { scanUid(); return; }
   if (!strcmp(line,"STOP")) { finish(false); return; }
   if (!strcmp(line,"KEEP")) { if (running) lastKeep=millis(); return; }
   // Parse strictly so overflow or a truncated command cannot become a dose.
