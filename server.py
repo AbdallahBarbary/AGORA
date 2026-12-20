@@ -7,10 +7,84 @@ from engine import Config, Farm
 from environment import EnvironmentConfig
 from run_store import RunStore
 from pots import assess_pots
+from pot_log import PotLog
+import sqlite3
 
 DEFAULT_POLICY = 'bdi'
 farm=Farm(policy=DEFAULT_POLICY); lock=Lock(); root=Path(__file__).parent/'web'
 run_store=RunStore(Path(__file__).with_name('agora_runs.sqlite3'))
+# Real-pot recording starts only when this file is run as the server (see __main__), so
+# test servers that import Handler never write to the project's pot log.
+pot_log=None
+POT_LOG_PATH=Path(__file__).with_name('agora_pots.sqlite3')
+
+
+def pot_advice(data):
+    """Advice for the real pots, plus a trace number and whether it was recorded.
+    Recording problems never stop the advice from being returned."""
+    result=assess_pots(data)
+    if pot_log is None:
+        result.update(trace=None, recording='off')
+        return result
+    result['trace']=pot_log.next_trace()
+    if data.get('source')!='live':
+        result['recording']='sample'
+        return result
+    try:
+        pot_log.record_advice(data,result,result['trace'])
+        result['recording']='on'
+    except (sqlite3.Error,OSError):
+        result['recording']='error'
+    return result
+
+
+def _pot_log_get(handler):
+    """GET addresses for the pot log. Returns True when the path was handled."""
+    path=handler.path
+    if not path.startswith('/api/pots/'):
+        return False
+    if pot_log is None:
+        handler.respond({'error':'Recording is off. Start the dashboard with: python server.py'},503); return True
+    try:
+        if path=='/api/pots/summary':
+            handler.respond(pot_log.summary()); return True
+        if path=='/api/pots/setup':
+            handler.respond({'setup':pot_log.latest_setup()}); return True
+        prefix='/api/pots/export/'
+        if path.startswith(prefix) and path.endswith('.csv'):
+            table=path[len(prefix):-4]
+            payload=pot_log.export_csv(table).encode('utf-8')
+            handler.send_response(200)
+            handler.send_header('Content-Type','text/csv; charset=utf-8')
+            handler.send_header('Content-Disposition',f'attachment; filename="agora-pots-{table}.csv"')
+            handler.send_header('Cache-Control','no-store')
+            handler.end_headers(); handler.wfile.write(payload); return True
+    except ValueError as e:
+        handler.respond({'error':str(e)},404); return True
+    except (sqlite3.Error,OSError) as e:
+        handler.respond({'error':f'Pot log unavailable: {e}'},503); return True
+    return False
+
+
+def _pot_log_post(path, data):
+    """POST addresses for the pot log. Returns (payload, status) or None if not a pot log path."""
+    if path not in ('/api/pots/event','/api/pots/setup','/api/pots/trial'):
+        return None
+    if pot_log is None:
+        return {'status':'off'},200
+    try:
+        if path=='/api/pots/event':
+            return {'status':pot_log.record_event(data)},200
+        if path=='/api/pots/setup':
+            return {'saved':pot_log.save_setup(data.get('setup'),data.get('note'))},201
+        action=data.get('action')
+        if action=='start':
+            return {'trial':pot_log.start_trial(data.get('name'),data.get('schedule'),data.get('notes'))},201
+        if action=='end':
+            return {'trial':pot_log.end_trial(data.get('outcome'),data.get('notes'))},200
+        raise ValueError('Action must be start or end')
+    except (sqlite3.Error,OSError) as e:
+        return {'error':f'Pot log unavailable: {e}'},503
 
 def walkthrough():
     """Capture one reproducible BDI cycle in a farm separate from the live dashboard."""
@@ -64,6 +138,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(walkthrough())
         if self.path=='/api/runs':
             return self.respond({'runs':run_store.list_runs()})
+        if _pot_log_get(self): return
         if self.path=='/api/report.pdf':
             with lock: snapshot=farm.state()
             day=1+(snapshot['tick']*snapshot['config']['tick_minutes'])//1440
@@ -79,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
                 return _send_pdf(self,snapshot,f"agora-saved-run-{run_id}.pdf")
         paths={'/':'index.html','/app.js':'app.js','/style.css':'style.css',
                '/relay':'pots.html','/pots':'pots.html','/pots.js':'pots.js','/pots.css':'pots.css',
-               '/pot-vision.js':'pot-vision.js'}
+               '/pot-vision.js':'pot-vision.js','/pots-live.js':'pots-live.js'}
         if self.path not in paths: return self.respond({'error':'Not found'},404)
         p=root/paths[self.path]; self.send_response(200)
         self.send_header('Content-Type',{'html':'text/html','js':'text/javascript','css':'text/css'}[p.suffix[1:]])
@@ -91,13 +166,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond({'error':'Origin rejected'},403)
         try:
             length=int(self.headers.get('Content-Length',0))
-            if not 0 <= length <= (100_000 if self.path == '/api/pots' else 4096):
+            if not 0 <= length <= (100_000 if self.path == '/api/pots' else 300_000 if self.path == '/api/pots/setup' else 4096):
                 raise ValueError('Request too large')
             data=json.loads(self.rfile.read(length) or b'{}')
             if not isinstance(data,dict): raise ValueError('Expected a JSON object')
             if self.path=='/api/pots':
                 # Advice only. Never advances the field simulator or communicates with hardware.
-                return self.respond(assess_pots(data))
+                return self.respond(pot_advice(data))
+            answer=_pot_log_post(self.path,data)
+            if answer is not None:
+                return self.respond(*answer)
             if self.path=='/api/runs':
                 if 'name' in data and not isinstance(data['name'],str): raise ValueError('Run name must be text')
                 with lock: saved=run_store.save(farm.state(),data.get('name'))
@@ -122,7 +200,10 @@ if __name__=='__main__':
 
     parser = ArgumentParser(description='Serve the local AGORA dashboard.')
     parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--no-pot-log', action='store_true', help='Do not record the real pots.')
     args = parser.parse_args()
+    if not args.no_pot_log:
+        pot_log = PotLog(POT_LOG_PATH)
     with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as http:
         print(f'AGORA running at http://127.0.0.1:{http.server_port}', flush=True)
         http.serve_forever()

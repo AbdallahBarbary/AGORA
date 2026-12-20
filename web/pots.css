@@ -33,4 +33,10 @@ details p{margin:10px 0}
 #vision{display:grid;gap:10px}
 #vision video,#vision canvas{max-width:100%}
 summary{font-size:14px}
+#rec-status[data-state=ok]{color:var(--ok)}
+#rec-status[data-state=warn]{color:var(--need)}
+#recording h2{font-size:15px;margin:14px 0 6px}
+#recording label{font-size:13px;color:var(--soft)}
+#recording input{display:block;margin-top:4px;color:var(--text)}
+#trial-notes,#backup-note{width:min(420px,100%)}
 @media(max-width:740px){#pots{grid-template-columns:100%}.wrap{padding-left:12px;padding-right:12px}.topbar-in{gap:8px}.card{padding:14px}.metrics strong{font-size:15px}.ctl-row{gap:7px}#mode{font-size:12px}}

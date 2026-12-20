@@ -9,3 +9,8 @@ data/*
 agora_runs.sqlite3
 agora_runs.sqlite3-shm
 agora_runs.sqlite3-wal
+
+# Local recordings of the real pots (export results as CSV)
+agora_pots.sqlite3
+agora_pots.sqlite3-shm
+agora_pots.sqlite3-wal

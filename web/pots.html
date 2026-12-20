@@ -52,6 +52,47 @@
     </details>
   </section>
 
+  <details class="card disclosure" id="recording"><summary>Recording and backup · <span id="rec-status" role="status">Not recording</span></summary>
+    <p class="soft" id="rec-summary"></p><p class="soft" id="rec-outbox"></p>
+    <h2>Trial</h2>
+    <p class="soft" id="trial-state">Open this panel to check the current trial.</p>
+    <div class="ctl-row">
+      <label>Name <input id="trial-name" maxlength="80" autocomplete="off"></label>
+      <label>Schedule <select id="trial-schedule"><option value="current-rule">Current rule</option><option value="fixed">Fixed</option><option value="independent">Independent</option><option value="cooperative">Cooperative</option><option value="other">Other</option></select></label>
+      <button class="btn" id="trial-start">Start trial</button>
+      <label>Outcome <select id="trial-outcome"><option value="completed">Completed</option><option value="failed">Failed</option><option value="stopped">Stopped early</option></select></label>
+      <button class="btn" id="trial-end">End trial</button>
+    </div>
+    <label>Notes <input id="trial-notes" maxlength="1000" autocomplete="off"></label>
+    <h2>Measured water</h2>
+    <p class="soft">After a pulse, weigh the pot or catch the water in a measuring cup. The volume is linked to that pot's last recorded pulse.</p>
+    <div class="ctl-row">
+      <label>Pot <select id="measure-pot"></select></label>
+      <label>Measured (mL) <input id="measure-ml" type="number" min="0" max="100" step="0.1"></label>
+      <label>Method <select id="measure-method"><option value="cup">Measuring cup</option><option value="scale">Weighing</option></select></label>
+      <button class="btn" id="measure-save">Record volume</button>
+    </div>
+    <p class="soft" id="measure-result" role="status"></p>
+    <h2>Germination</h2>
+    <div class="ctl-row">
+      <label>Pot <select id="germ-pot"></select></label>
+      <label>Seed type <input id="germ-seed" maxlength="40" autocomplete="off"></label>
+      <label>Seeds sown <input id="germ-sown" type="number" min="1" step="1"></label>
+      <label>Sprouted <input id="germ-up" type="number" min="0" step="1"></label>
+      <button class="btn" id="germ-save">Record count</button>
+    </div>
+    <p class="soft" id="germ-result" role="status"></p>
+    <h2>Setup backup</h2>
+    <p class="soft">Tags, crops, calibration, pump flow and the watering log live only in this browser. Save a copy to the project after any change. Restore only after clearing the browser or moving to another one.</p>
+    <div class="ctl-row">
+      <label>Note <input id="backup-note" maxlength="200" autocomplete="off"></label>
+      <button class="btn" id="backup-save">Save setup to project</button>
+      <button class="btn" id="backup-restore">Restore setup…</button>
+    </div>
+    <p class="soft" id="backup-result" role="status"></p>
+    <p class="soft">Download: <a href="/api/pots/export/readings.csv">readings</a> · <a href="/api/pots/export/decisions.csv">decisions</a> · <a href="/api/pots/export/events.csv">events</a> · <a href="/api/pots/export/trials.csv">trials</a></p>
+  </details>
+
   <div id="pots"></div>
   <details class="card disclosure" id="camera"><summary>Optional leaf colour check</summary>
     <div id="vision"></div>
@@ -63,5 +104,6 @@
   </div>
 </main>
 <script src="/pot-vision.js"></script>
+<script src="/pots-live.js"></script>
 <script src="/pots.js"></script>
 </body></html>

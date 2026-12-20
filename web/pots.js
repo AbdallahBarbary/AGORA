@@ -182,6 +182,7 @@ function notStarted() {
   roundStart = p.undo.roundStart;
   refusals++;
   settings.locked = refusals >= MAX_REFUSALS;
+  logEvent('not-started',p.i,{pulse_ms:p.ms,refusals,locked:settings.locked},p.trace);
   write('STOP');
   record(p.i,p.reason+' · Not started by the Uno · no water'+
     (settings.locked ? ' · refused '+MAX_REFUSALS+' times in a row, check the Uno before retrying' : ''));
@@ -196,6 +197,8 @@ function endPulse(ok) {
   job = null;
   refusals = 0;
   settings.locked = !ok;
+  logEvent(ok ? 'pulse-end' : 'interrupted',p.i,{pulse_ms:p.ms,estimated_ml:ok ? p.amount : null,
+    result:ok ? 'complete' : 'stopped by the Uno'},p.trace);
   record(p.i,p.reason+' · '+(ok ? 'Pump ran '+p.ms+' ms · estimated '+ml(p.amount) : 'Interrupted · volume unknown'));
   el('feedback').textContent = positions[p.i] + (ok ?
     ' · pulse complete. Estimated ' + ml(p.amount) + '. Check soil again after five minutes.' :
@@ -321,6 +324,8 @@ function showResponse(i, row) {
     check.after = row.level;
     const verdict = followUp(check);
     if (verdict === 'weak') settings.locked = true;
+    logEvent('follow-up',i,{before:check.before,after:check.after,expected:check.expected ?? null,verdict,
+      seconds_after:age},check.trace ?? null);
     record(i,'Follow-up '+pct(check.before)+' → '+pct(check.after)+
       (Number.isFinite(check.expected) ? ' (expected +'+check.expected.toFixed(1)+')' : '')+FOLLOW_UP[verdict][0]);
     save();
@@ -328,6 +333,7 @@ function showResponse(i, row) {
   if (check.after == null && !check.missed) {
     check.missed = true;
     settings.locked = true;
+    logEvent('follow-up',i,{before:check.before,after:null,expected:check.expected ?? null,verdict:'missing'},check.trace ?? null);
     record(i,'Missing follow-up · inspect before retrying');
   }
   if (check.after == null) return 'No valid follow-up reading in the 5–15 minute window.';
@@ -383,11 +389,12 @@ async function assess() {
   });
   try {
     const r = await fetch('/api/pots',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({pots,now:stamp,budget_ml:budget()})});
+      body:JSON.stringify({pots,now:stamp,budget_ml:budget(),source:preview?'sample':'live',session:liveSession})});
     if (!r.ok) throw Error();
     const result = await r.json();
     if (seq !== generation) return;
     showDecision(result);
+    showRecording(result.recording);
     advice = {result,pots,time:Date.now()};
     pulseOnNextFrame = !preview && !!plan();   // sent from receive() when the next reading arrives
     controls();
@@ -448,6 +455,7 @@ function write(command) {
 function stop(message) {
   if (serial && frame) write('STOP');
   if (job) {
+    logEvent('interrupted',job.i,{pulse_ms:job.ms,estimated_ml:null,result:message},job.trace);
     record(job.i,message+' Volume unknown. Inspect the line.');
     job = null;
     el('feedback').textContent = message + ' Withdrawal unverified. Inspect the line before retrying.';
@@ -467,8 +475,9 @@ function startPulse() {
   settings.registry[assigned[p.i]].last = now();
   settle();
   // Expected rise in moisture points from the estimated volume and this pot's calibrated span.
+  const trace = advice.result.trace ?? null;
   settings.pots[p.i].response = {crop:advice.pots[p.i].crop,before:advice.result.pots[p.i].level,
-                                 expected:100*p.amount/advice.pots[p.i].capacity_ml};
+                                 expected:100*p.amount/advice.pots[p.i].capacity_ml,trace};
   if (!save()) { controls(); return; }
   history[p.i] = [];
   job = {...p, start:Date.now(),
@@ -481,6 +490,9 @@ function startPulse() {
   job.reason = adviceReason;
   job.undo = undo;
   job.started = false;
+  job.trace = trace;
+  logEvent('pulse-start',p.i,{crop:job.crop,pulse_ms:p.ms,estimated_ml:p.amount,flow_ml_s:settings.pots[p.i].rate,
+    frame:frame.id,level:row.level,requested_ml:row.requested_ml,allocated_ml:row.allocated_ml,reason:row.status},trace);
   el('feedback').textContent = 'Requested a pulse at '+positions[p.i]+'. Watch the outlet.';
   write('PULSE ' + frame.id + ' ' + (p.i+1) + ' ' + p.ms);
   controls();
@@ -516,6 +528,7 @@ function receive(line) {
   const f = parseFrame(line);
   if (!f || (frame && f.id <= frame.id && !(frame.id > 65520 && f.id < 16))) return;
   const first = !frame;
+  if (frame && frame.wet !== f.wet) logEvent(f.wet ? 'float-ok' : 'float-low',null,{frame:f.id});
   frame = f;
   el('mode').textContent = 'USB live';
   el('mode').classList.add('live');
@@ -536,6 +549,7 @@ function receive(line) {
 async function disconnect(link) {
   if (!link || link !== serial) return;
   stop('USB connection lost.');
+  logEvent('usb-lost',null,{});
   serial = null;
   frame = advice = null;
   finishTag('Disconnected. Reconnect and read the tag to check its contents.');
@@ -619,6 +633,7 @@ renderLog();
 document.addEventListener('input',settle);
 document.addEventListener('focusout',settle);
 initReader();
+setupRecording();
 el('budget').oninput = assess;
 drawCards();
 el('tank').textContent = 'Sample readings · no pump commands';
