@@ -340,7 +340,7 @@ class ManagerAgent:
                 row['allocated'] = allocations.get(row['cell'], 0.0)
                 row['change'] = row['allocated'] - row['offered']
                 row['minimum_met'] = row['allocated'] + 1e-8 >= row['minimum']
-            for zone in {r['zone'] for r in recommendations}:
+            for zone in dict.fromkeys(r['zone'] for r in recommendations):   # agent order, repeatable
                 rows = [r for r in negotiation['plots'] if r['zone'] == zone]
                 send_negotiation(bus, cycle, MANAGER, zone, negotiation['conversation'], 'confirm',
                                  f"Confirmed {sum(r['allocated'] for r in rows):,.0f} L for {zone} this cycle. "
