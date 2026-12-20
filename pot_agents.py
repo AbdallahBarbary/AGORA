@@ -1,0 +1,329 @@
+"""The four BDI zone agents and the Manager, running on the real pots. Volumes are in mL.
+
+One zone agent per pot (North, East, West, South). Every ROUND_SECONDS the agents read the latest
+calibrated moisture, share evidence, propose doses, and negotiate with the Manager over the water
+the page allows for this round. The page asks for advice every 1.2 s; between rounds it gets the
+round's decision again, with the current rule's safety checks applied on top.
+
+Modes
+  advise   the current rule (pots.py) waters; the agents' decisions are shown and recorded beside it
+  control  the agents' allocations replace the rule's, but only for pots the rule considers safe to
+           water now (valid reading, not soaking after a dose); the 10 mL and one-pump limits stay
+
+The agents never see simulator data. Their only inputs are the page's readings, its budget, and
+pulse results reported by the page.
+"""
+from collections import deque
+from dataclasses import dataclass, replace
+from math import floor
+from threading import Lock
+import time
+
+from agents import AgentConfig, ManagerAgent, MANAGER
+from bdi import BDIZoneAgent
+from crop_profiles import PROFILES
+from engine import Config
+from forecast import TrendForecaster
+from messaging import MessageBus
+from pots import MAX_DOSE_ML
+
+ZONES = ('North', 'East', 'West', 'South')
+CROPS = {profile.name: profile for profile in PROFILES.values()}
+ROUND_SECONDS = 300      # one decision round; matches the pumps' 5-minute pause
+GAP_RESET = 3            # missed rounds after which old readings no longer make a trend
+RESUME_AFTER = 2         # valid rounds a pot needs after a lost reading before it may ask for water
+REFILL_BAND = 15         # ASSUMPTION: refill to this many points above the stress line when water is plentiful
+POT_SENSOR_NOISE = 2.0   # ASSUMPTION: moisture points of probe noise, until measured from the log
+MODES = ('advise', 'control')
+
+# Forecasting over 5-minute rounds: a one-hour look-ahead from at least 15 minutes of readings,
+# the same minimum the current rule uses. The tank is one round's budget (one full dose).
+POT_AGENT_CONFIG = AgentConfig(forecast_minutes=60, forecast_window=12, min_trend_readings=3, min_readings=1,
+                               comfortable_tank=MAX_DOSE_ML)
+
+
+@dataclass(frozen=True)
+class PotConfig(Config):
+    """Config in mL for one pot: one 'point' is 1% of the pot's calibrated water span."""
+    capacity_ml: float = 200
+    round_budget_ml: float = 10
+    max_dose_ml: float = MAX_DOSE_ML
+
+    @property
+    def litres_per_point(self):
+        return self.capacity_ml / 100
+
+    @property
+    def pump_budget(self):
+        return self.round_budget_ml
+
+    @property
+    def plot_budget(self):
+        return self.max_dose_ml
+
+
+def pot_config(crop, capacity_ml, budget_ml):
+    trigger = round(100 * (1 - CROPS[crop].depletion), 6)
+    return PotConfig(trigger=trigger, critical=trigger / 2, target=min(100, trigger + REFILL_BAND),
+                     sensor_noise=POT_SENSOR_NOISE, soil_dropout_rate=0, tick_minutes=ROUND_SECONDS // 60,
+                     capacity_ml=capacity_ml, round_budget_ml=budget_ml)
+
+
+def _ml(value):
+    return floor(max(0.0, value) * 100 + 1e-9) / 100
+
+
+class PotZoneAgent(BDIZoneAgent):
+    """A BDI zone agent for one pot. No air sensor, so forecasts use soil readings only."""
+
+    def __init__(self, name, crop):
+        super().__init__(name, POT_AGENT_CONFIG, TrendForecaster(POT_AGENT_CONFIG.min_trend_readings), crop_name=crop)
+        self.unit = 'mL'
+
+    def read_inbox(self, bus, config):
+        # Take the Manager's price only. Water counts as received when the page reports a
+        # finished pulse, not when it is authorized, because the Uno can refuse a pulse.
+        for message in bus.receive(self.name):
+            if message['kind'] == 'tank-status':
+                self.price = message['body']['price']
+
+    def report_evidence(self, bus, cycle, cells, readings, config):
+        self.read_inbox(bus, config)
+        previous = self.intentions.copy()
+        mine, assessments = self.assess_zone(cycle, cells, readings, config)
+        status = self.zone_status(mine, {a['cell']: a['level'] for a in assessments}, config)
+        urgent = [a for a in assessments if a['priority'] == 'critical']
+        drying = [a['cell'] for a in assessments if a['rate'] < 0]
+        demand = sum(a['amount'] for a in urgent)
+        deficit = sum(max(0.0, config.trigger - a['level']) for a in assessments) * config.litres_per_point
+        report = dict(status, urgent_demand=demand, urgent_plots=[a['cell'] for a in urgent], deficit=deficit,
+                      irrigation_checks=[a['outcome'] for a in assessments if a.get('outcome', {}).get('investigation')],
+                      urgent_deliverable=sum(min(a['amount'], config.plot_budget) for a in urgent),
+                      drying_plots=drying)
+        bus.send(cycle, self.name, MANAGER, 'zone-evidence', report,
+                 f"{status['dry']} pot estimated dry, {len(drying)} trending down. "
+                 f"Critical request {demand:.1f} mL.")
+        return mine, previous, assessments
+
+
+class PotAgents:
+    def __init__(self):
+        self.lock = Lock()
+        self.mode = 'advise'
+        self.round = 0
+        self.last_round_at = None
+        self.view = None                 # the latest round, as shown on the page
+        self.agents = [None] * 4
+        self.crops = [None] * 4
+        self.delivered = [0.0] * 4       # mL reported delivered since the last round
+        self.delivered_this_round = [0.0] * 4
+        self.waits = [0] * 4             # rounds below the stress line without water
+        self.valid_streak = [0] * 4
+        self.lost = [False] * 4          # lost its reading and has not yet recovered
+        self.seen_valid = [False] * 4    # had a valid reading since its agent started (setup is not a fault)
+        self.last_level = [None] * 4
+        self.fallbacks = 0
+        self.pot_rounds = 0
+        self.seen_events = deque(maxlen=500)   # pulse events already counted, so resends don't add water
+        self.inputs = []                        # this round's readings and water, for the log
+        self.manager = ManagerAgent(POT_AGENT_CONFIG)
+        self.manager.unit = 'mL'
+        self.manager.track_waits = False
+        self.bus = MessageBus(keep=200)
+        for name in (MANAGER, *ZONES):
+            self.bus.register(name)
+
+    # ---------- events from the page ----------
+    def pulse_result(self, pot, estimated_ml, event_id=None):
+        """A finished pulse. Interrupted pulses report None and count as no known water."""
+        if type(pot) is not int or not 0 <= pot <= 3:
+            return
+        if type(estimated_ml) not in (int, float) or not 0 < estimated_ml <= MAX_DOSE_ML:
+            return
+        with self.lock:
+            if event_id is not None:
+                if event_id in self.seen_events:
+                    return
+                self.seen_events.append(event_id)
+            if estimated_ml:
+                self.delivered[pot] += estimated_ml
+                self.delivered_this_round[pot] += estimated_ml
+
+    def set_mode(self, mode):
+        if mode not in MODES:
+            raise ValueError('Mode must be advise or control')
+        with self.lock:
+            self.mode = mode
+        return mode
+
+    # ---------- advice ----------
+    def advise(self, data, result, now=None):
+        """Run a round if one is due, then return the agents' view and (in control) the new advice."""
+        now = time.time() if now is None else now
+        if data.get('source') != 'live':
+            return result, None
+        with self.lock:
+            crops = [row['crop'] if row['crop'] in CROPS else None for row in result['pots']]
+            # A pot's first valid reading (just calibrated) also starts a round, so it doesn't wait 5 minutes.
+            new_reading = any(crop and row['level'] is not None and not self.seen_valid[i]
+                              for i, (crop, row) in enumerate(zip(crops, result['pots'])))
+            due = (self.last_round_at is None or now - self.last_round_at >= ROUND_SECONDS
+                   or crops != self.crops or new_reading)
+            if due:
+                if self.last_round_at is not None and now - self.last_round_at > GAP_RESET * ROUND_SECONDS:
+                    self.agents = [None] * 4     # too long without readings: start fresh trends
+                self.run_round(data, result, crops, now)
+            view = dict(self.view, mode=self.mode, seconds_to_next_round=max(0, round(ROUND_SECONDS - (now - self.last_round_at))))
+            if self.mode == 'control':
+                result = self.control(data, result)
+            return result, view
+
+    def run_round(self, data, result, crops, now):
+        self.round += 1
+        cycle = self.round
+        self.last_round_at = now
+        budget = float(data.get('budget_ml') or 0)
+        for i, crop in enumerate(crops):
+            if crop != self.crops[i]:
+                self.agents[i] = PotZoneAgent(ZONES[i], crop) if crop else None
+                self.waits[i], self.valid_streak[i], self.lost[i], self.last_level[i] = 0, 0, False, None
+                self.seen_valid[i] = False
+                self.bus.inboxes[ZONES[i]] = []
+            elif self.agents[i] is None and crop:
+                self.agents[i] = PotZoneAgent(ZONES[i], crop)
+        self.crops = crops
+
+        active, self.inputs = [], []
+        for i, (pot, row) in enumerate(zip(data['pots'], result['pots'])):
+            agent = self.agents[i]
+            # Waiting: the pot was below its stress line last round and received no water since.
+            if self.last_level[i] is not None and row['trigger'] is not None:
+                below = self.last_level[i] < row['trigger']
+                self.waits[i] = self.waits[i] + 1 if below and self.delivered[i] <= 0 else 0
+            valid = agent is not None and row['level'] is not None and isinstance(pot, dict)
+            if agent is not None and not valid and self.seen_valid[i]:
+                self.fallbacks += 1
+                self.lost[i], self.valid_streak[i] = True, 0
+            elif valid:
+                self.seen_valid[i] = True
+                self.valid_streak[i] += 1
+                if self.valid_streak[i] >= RESUME_AFTER:
+                    self.lost[i] = False
+            if agent is not None and self.seen_valid[i]:
+                self.pot_rounds += 1
+            if valid:
+                config = pot_config(agent.crop_name, pot['capacity_ml'], budget)
+                cell = f'{ZONES[i]} pot'
+                agent.pending[cell] = self.delivered[i] / config.litres_per_point
+                active.append((i, agent, config, cell, row['level']))
+            self.inputs.append(dict(pot=i, crop=crops[i], level=row['level'], delivered_ml=self.delivered[i],
+                                    capacity_ml=pot.get('capacity_ml') if isinstance(pot, dict) else None))
+            self.last_level[i] = row['level']
+            self.delivered[i] = 0.0
+        self.delivered_this_round = [0.0] * 4
+        for zone in ZONES:
+            if not any(a[1].name == zone for a in active):
+                self.bus.inboxes[zone] = []
+
+        decisions, assessments, negotiation, outlook = {}, {}, None, None
+        if active:
+            self.manager.announce(self.bus, cycle, budget)
+            drafts = [(i, agent, config, agent.report_evidence(
+                self.bus, cycle, [dict(id=cell, zone=agent.name, row=0, col=i)], {cell: level}, config))
+                for i, agent, config, cell, level in active]
+            first = active[0][2]
+            outlook = self.manager.collect_outlook(self.bus, budget, 0.0, 0.0, deliverable=min(budget, first.pump_budget))
+            self.manager.share_outlook(self.bus, cycle, outlook)
+            for i, agent, config, draft in drafts:
+                for a in agent.finalize_proposals(self.bus, cycle, draft, config):
+                    if self.lost[i] and a['amount'] > 0:
+                        # Recovering from a lost reading: watch a little longer before asking.
+                        a.update(option='wait', amount=0.0, minimum_dose=0.0,
+                                 rationale='Reading just recovered. Waiting for steady readings before asking for water.')
+                    assessments[i] = a
+            # Recovering pots were asked to wait above, so their requests don't reach the Manager.
+            recovering = {f'{ZONES[i]} pot' for i, *_ in active if self.lost[i]}
+            self.bus.inboxes[MANAGER] = [m for m in self.bus.inboxes[MANAGER]
+                                         if not (m['kind'] == 'recommendation' and m['body']['cell'] in recovering)]
+            self.manager.wait_cycles = {f'{ZONES[i]} pot': self.waits[i] for i in range(4)}
+            configs = {agent.name: config for _, agent, config, _, _ in active}
+            review = self.manager.review(
+                self.bus, cycle, budget, config=first,
+                negotiate=lambda: [agent.respond_to_offer(self.bus, cycle, configs[agent.name]) for _, agent, *_ in active])
+            decisions = {d['cell']: d for d in review['decisions']}
+            negotiation = review['assessment'].get('negotiation')
+            for _, agent, *_ in active:      # decisions are read from the review, not the inbox
+                self.bus.inboxes[agent.name] = []
+
+        pots = []
+        for i in range(4):
+            a, crop = assessments.get(i), crops[i]
+            d = decisions.get(f'{ZONES[i]} pot') if a else None
+            intention = (a or {}).get('bdi', {}).get('intention', {})
+            if not crop:
+                state, reason = 'no crop', 'No crop assigned to this pot.'
+            elif a is None and not self.seen_valid[i]:
+                state, reason = 'setup', 'No valid reading yet. Calibrate this pot and check its probe.'
+            elif a is None:
+                state, reason = 'fallback', 'No valid reading this round. The agent asks for no water until readings return.'
+            else:
+                state = d['status'] if d else ('deferred' if a.get('bdi', {}).get('shared_evidence') else 'monitoring')
+                reason = d['reason'] if d else a['rationale']
+            pots.append(dict(
+                zone=ZONES[i], crop=crop, state=state, reason=reason,
+                level=None if a is None else a['level'], forecast=None if a is None else a['forecast'],
+                requested_ml=_ml(d['amount']) if d else 0.0, protective_ml=_ml((a or {}).get('minimum_dose', 0)),
+                allocated_ml=_ml(d['allocated']) if d else 0.0, priority=(a or {}).get('priority'),
+                deadline_rounds=(a or {}).get('deadline_cycles'), wait_rounds=self.waits[i],
+                goal=intention.get('goal'), transition=intention.get('transition'),
+                negotiation=(a or {}).get('negotiation', {}).get('action'), recovering=bool(a) and self.lost[i]))
+        messages = sorted((m for m in self.bus.feed if m['cycle'] == cycle), key=lambda m: m['id'])
+        self.view = dict(round=cycle, started=now, budget_ml=budget, pots=pots,
+                         outlook=None if outlook is None else outlook['message'],
+                         negotiation=None if negotiation is None else negotiation['rule'],
+                         fallbacks=self.fallbacks, pot_rounds=self.pot_rounds,
+                         messages=[dict(sender=m['sender'], recipient=m['recipient'], kind=m['kind'], text=m['text'])
+                                   for m in messages])
+
+    def restore(self, rounds, now=None):
+        """Rebuild each agent's reading history from logged rounds (oldest first) after a restart.
+        Intentions and negotiation history are not restored; the next round starts them afresh."""
+        now = time.time() if now is None else now
+        recent = [r for r in rounds if now - r['time'] <= GAP_RESET * ROUND_SECONDS * 4]
+        if not recent or now - recent[-1]['time'] > GAP_RESET * ROUND_SECONDS:
+            return 0
+        with self.lock:
+            for stored in recent:
+                for item in stored['inputs']:
+                    i, crop = item['pot'], item['crop']
+                    if crop not in CROPS:
+                        continue
+                    if self.crops[i] != crop:
+                        self.crops[i], self.agents[i] = crop, PotZoneAgent(ZONES[i], crop)
+                    if item['level'] is None or not item.get('capacity_ml'):
+                        continue
+                    agent = self.agents[i]
+                    history = agent.memory.setdefault(f'{ZONES[i]} pot', [])
+                    history.append((item['level'], item['delivered_ml'] / (item['capacity_ml'] / 100)))
+                    del history[:-agent.ac.forecast_window]
+                    self.last_level[i] = item['level']
+            self.round = recent[-1]['round']
+            self.last_round_at = recent[-1]['time']
+        return len(recent)
+
+    def control(self, data, result):
+        """Replace the rule's allocations with the agents', where the rule says the pot is safe now."""
+        budget = float(data.get('budget_ml') or 0)
+        rows = [dict(row) for row in result['pots']]
+        order = []
+        for i, (row, agent_row) in enumerate(zip(rows, self.view['pots'])):
+            remaining = max(0.0, agent_row['allocated_ml'] - self.delivered_this_round[i])
+            safe = row['level'] is not None and not row['status'].startswith('Wait') and agent_row['state'] != 'fallback'
+            dose = _ml(min(remaining, budget, MAX_DOSE_ML)) if safe else 0.0
+            row.update(requested_ml=agent_row['requested_ml'], allocated_ml=dose,
+                       status='Agents: ' + (agent_row['state'] if safe else 'wait for a safe reading'))
+            if dose:
+                order.append((agent_row['priority'] != 'critical',
+                              agent_row['deadline_rounds'] if agent_row['deadline_rounds'] is not None else float('inf'),
+                              -agent_row['wait_rounds'], i))
+        return dict(result, pots=rows, next=min(order)[-1] if order else None)

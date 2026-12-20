@@ -27,10 +27,10 @@ READING_EVERY = 60       # seconds between stored readings of a steady pot
 READING_STEP = 3         # ADC counts that count as a change worth storing
 KEEP_TRACES = 300        # recent advice kept in memory so a pulse can be tied to its advice
 EVENT_KINDS = ('pulse-start', 'pulse-end', 'not-started', 'interrupted', 'follow-up', 'measured',
-               'germination', 'usb-lost', 'float-low', 'float-ok', 'sensor-check', 'note')
+               'germination', 'usb-lost', 'float-low', 'float-ok', 'sensor-check', 'note', 'mode')
 SCHEDULES = ('current-rule', 'fixed', 'independent', 'cooperative', 'other')
 OUTCOMES = ('completed', 'failed', 'stopped')
-TABLES = ('readings', 'decisions', 'events', 'trials', 'setups')
+TABLES = ('readings', 'decisions', 'events', 'trials', 'setups', 'agent_rounds')
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS readings (
@@ -49,6 +49,9 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS trials (
     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, schedule TEXT NOT NULL,
     started_utc TEXT NOT NULL, ended_utc TEXT, code_version TEXT, notes TEXT, outcome TEXT);
+CREATE TABLE IF NOT EXISTS agent_rounds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, server_utc TEXT NOT NULL, unix_time REAL NOT NULL,
+    round INTEGER NOT NULL, mode TEXT NOT NULL, inputs_json TEXT NOT NULL, view_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS setups (
     id INTEGER PRIMARY KEY AUTOINCREMENT, saved_utc TEXT NOT NULL, note TEXT, data_json TEXT NOT NULL);
 '''
@@ -185,6 +188,27 @@ class PotLog:
             except sqlite3.IntegrityError:
                 return 'duplicate'
         return 'stored'
+
+    # ---------- agent rounds ----------
+    def record_round(self, view, inputs, mode, session=None):
+        """One agent round: its inputs, every pot's decision and the round's messages."""
+        rows = [(_utc(view['started']), None, session, None, i, p['crop'], p['level'], None, p['forecast'],
+                 None, p['requested_ml'], p['allocated_ml'], 0, view['budget_ml'], p['state'],
+                 'agents-' + mode) for i, p in enumerate(view['pots'])]
+        with self._connect() as db:
+            db.execute('INSERT INTO agent_rounds (server_utc, unix_time, round, mode, inputs_json, view_json) '
+                       'VALUES (?,?,?,?,?,?)', (_utc(view['started']), view['started'], view['round'], mode,
+                                                json.dumps(inputs, separators=(',', ':')),
+                                                json.dumps(view, separators=(',', ':'))))
+            db.executemany('INSERT INTO decisions (server_utc, page_time, session, trace, pot, crop, level, trigger_level, '
+                           'forecast, hours_to_stress, requested_ml, allocated_ml, first, budget_ml, status, decided_by) '
+                           'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
+
+    def recent_rounds(self, limit=24):
+        with self._connect() as db:
+            rows = db.execute('SELECT round, unix_time, inputs_json FROM agent_rounds ORDER BY id DESC LIMIT ?',
+                              (limit,)).fetchall()
+        return [dict(round=r['round'], time=r['unix_time'], inputs=json.loads(r['inputs_json'])) for r in reversed(rows)]
 
     # ---------- setup copies ----------
     def save_setup(self, data, note=None):

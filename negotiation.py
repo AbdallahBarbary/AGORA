@@ -4,6 +4,8 @@ The opening offer shares delivery within critical/normal tiers. Agents can
 counter with feasible protective needs or concede an optional refill. The
 Manager then applies crop-aware priorities; no offer is executed beforehand.
 """
+from units import volume_text
+
 EPSILON = 1e-8
 KIND = 'water-negotiation'
 
@@ -21,7 +23,7 @@ def opening_offer(requests, tank, config):
     return offers
 
 
-def respond(requests, offers, config, peer_shortfall):
+def respond(requests, offers, config, peer_shortfall, unit='L'):
     replies = []
     for r in requests:
         offered = offers.get(r['cell'], 0.0)
@@ -32,7 +34,7 @@ def respond(requests, offers, config, peer_shortfall):
             reason = 'My optional refill can wait one cycle so peers can protect their crops.'
         elif offered + EPSILON < minimum:
             action, cap = 'counter', min(r['amount'], config.plot_budget)
-            reason = f'This offer falls short of my feasible protective need of {minimum:,.0f} L this cycle.'
+            reason = f'This offer falls short of my feasible protective need of {volume_text(minimum, unit)} this cycle.'
         else:
             action, cap = 'accept', offered if peer_shortfall > EPSILON else min(r['amount'], config.plot_budget)
             reason = 'This offer covers my feasible protection for this cycle.'

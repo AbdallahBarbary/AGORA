@@ -46,6 +46,11 @@
       <button class="btn" id="stop">Stop pump</button>
       <span id="permit" class="soft"></span>
     </div>
+    <div class="ctl-row" id="agent-controls" hidden>
+      <label>Water decided by <select id="decider"><option value="advise">Current rule · agents advise</option><option value="control">Agents</option></select></label>
+      <span class="soft" id="agent-round"></span>
+    </div>
+    <details class="disclosure" id="agent-messages" hidden><summary>Agent messages this round</summary><ol id="agent-feed"></ol></details>
     <p id="feedback" role="status"></p>
     <button class="btn" id="review" hidden>I inspected the pump and tube</button>
     <details class="disclosure" id="setup"><summary>Relay setup</summary><p>Use AgoraRelay with an active-LOW board only. The float checks for low water. Calibrate each probe and measure pump flow with a cup. One supervised pulse runs for 0.2–2 seconds. Wait five minutes before repeating. Volumes are estimates.</p>

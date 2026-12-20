@@ -223,6 +223,7 @@ function drawCards() {
       </div>
       <p id="reason${i}"></p><p class="observation" id="seen${i}"></p>
       <p class="observation" id="response${i}"></p>
+      <p class="observation agent-advice" id="agent${i}"></p>
       ${preview ? '<div class="ctl-row">' + field('sample'+i,'Sample moisture %',1) + '</div>' :
         `<details class="disclosure"><summary>Calibrate pot · <span id="raw${i}">Waiting</span></summary>
           <div class="ctl-row">${Object.entries(calibration).map(([k,v]) => field(k+i,v)).join('')}</div>
@@ -354,6 +355,7 @@ function showDecision(result) {
       ? ' · At stress in about ' + Math.round(p.hours_to_stress * 60) + ' min' : '');
     el('pot'+i).dataset.first = String(i === result.next);
   });
+  showAgents(result.agents);
   const i = result.next;
   el('priority').textContent = i === null ? 'No dose authorized' :
     'First · ' + positions[i] + ' / ' + result.pots[i].crop + ' · ' + ml(result.pots[i].allocated_ml);
@@ -634,6 +636,7 @@ document.addEventListener('input',settle);
 document.addEventListener('focusout',settle);
 initReader();
 setupRecording();
+setupAgents();
 el('budget').oninput = assess;
 drawCards();
 el('tank').textContent = 'Sample readings · no pump commands';

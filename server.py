@@ -8,6 +8,7 @@ from environment import EnvironmentConfig
 from run_store import RunStore
 from pots import assess_pots
 from pot_log import PotLog
+from pot_agents import PotAgents
 import sqlite3
 
 DEFAULT_POLICY = 'bdi'
@@ -16,6 +17,7 @@ run_store=RunStore(Path(__file__).with_name('agora_runs.sqlite3'))
 # Real-pot recording starts only when this file is run as the server (see __main__), so
 # test servers that import Handler never write to the project's pot log.
 pot_log=None
+pot_agents=PotAgents()   # the four zone agents and Manager for the real pots (advise mode at start)
 POT_LOG_PATH=Path(__file__).with_name('agora_pots.sqlite3')
 
 
@@ -23,6 +25,9 @@ def pot_advice(data):
     """Advice for the real pots, plus a trace number and whether it was recorded.
     Recording problems never stop the advice from being returned."""
     result=assess_pots(data)
+    logged_round=pot_agents.round
+    result,view=pot_agents.advise(data,result)
+    result['agents']=view
     if pot_log is None:
         result.update(trace=None, recording='off')
         return result
@@ -31,7 +36,10 @@ def pot_advice(data):
         result['recording']='sample'
         return result
     try:
-        pot_log.record_advice(data,result,result['trace'])
+        decided_by='agents' if view and view['mode']=='control' else 'current-rule'
+        pot_log.record_advice(data,result,result['trace'],decided_by=decided_by)
+        if view and view['round']!=logged_round:
+            pot_log.record_round(view,pot_agents.inputs,view['mode'],data.get('session'))
         result['recording']='on'
     except (sqlite3.Error,OSError):
         result['recording']='error'
@@ -68,8 +76,19 @@ def _pot_log_get(handler):
 
 def _pot_log_post(path, data):
     """POST addresses for the pot log. Returns (payload, status) or None if not a pot log path."""
-    if path not in ('/api/pots/event','/api/pots/setup','/api/pots/trial'):
+    if path not in ('/api/pots/event','/api/pots/setup','/api/pots/trial','/api/pots/mode'):
         return None
+    if path=='/api/pots/event' and data.get('kind')=='pulse-end' and isinstance(data.get('data'),dict):
+        # The agents count water only from finished pulses; resent events are counted once.
+        pot_agents.pulse_result(data.get('pot'),data['data'].get('estimated_ml'),data.get('event_id'))
+    if path=='/api/pots/mode':
+        mode=pot_agents.set_mode(data.get('mode'))
+        if pot_log is not None:
+            try:
+                pot_log.record_event(dict(event_id=f'mode-{pot_log.next_trace()}',kind='mode',data={'mode':mode}))
+            except (sqlite3.Error,OSError):
+                pass
+        return {'mode':mode},200
     if pot_log is None:
         return {'status':'off'},200
     try:
@@ -204,6 +223,9 @@ if __name__=='__main__':
     args = parser.parse_args()
     if not args.no_pot_log:
         pot_log = PotLog(POT_LOG_PATH)
+        restored = pot_agents.restore(pot_log.recent_rounds())
+        if restored:
+            print(f'Pot agents resumed from {restored} logged rounds.', flush=True)
     with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as http:
         print(f'AGORA running at http://127.0.0.1:{http.server_port}', flush=True)
         http.serve_forever()
