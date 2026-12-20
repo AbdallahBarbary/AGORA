@@ -3,12 +3,16 @@
 One zone agent per pot (North, East, West, South). Every ROUND_SECONDS the agents read the latest
 calibrated moisture, share evidence, propose doses, and negotiate with the Manager over the water
 the page allows for this round. The page asks for advice every 1.2 s; between rounds it gets the
-round's decision again, with the current rule's safety checks applied on top.
+round's decision again.
+
+The agents decide the watering. pots.py converts each reading to % of the calibrated span and runs
+the safety checks the agents work within (invalid or out-of-range reading, missing calibration,
+the 5-minute soak after a dose). The 10 mL, 2-second, one-pump and low-water limits still apply.
 
 Modes
-  advise   the current rule (pots.py) waters; the agents' decisions are shown and recorded beside it
-  control  the agents' allocations replace the rule's, but only for pots the rule considers safe to
-           water now (valid reading, not soaking after a dose); the 10 mL and one-pump limits stay
+  control  the default: the agents decide, for pots the safety checks allow to be watered now
+  advise   testing only: the simple threshold rule in pots.py decides, and the agents' decisions
+           are shown and recorded beside it
 
 The agents never see simulator data. Their only inputs are the page's readings, its budget, and
 pulse results reported by the page.
@@ -119,7 +123,7 @@ class PotZoneAgent(BDIZoneAgent):
 class PotAgents:
     def __init__(self):
         self.lock = Lock()
-        self.mode = 'advise'
+        self.mode = 'control'   # the agents decide; 'advise' (the simple rule) is for testing only
         self.round = 0
         self.last_round_at = None
         self.view = None                 # the latest round, as shown on the page
@@ -394,6 +398,7 @@ class PotAgents:
             safe = row['level'] is not None and not row['status'].startswith('Wait') and agent_row['state'] != 'fallback'
             dose = _ml(min(remaining, budget, MAX_DOSE_ML)) if safe else 0.0
             row.update(requested_ml=agent_row['requested_ml'], allocated_ml=dose,
+                       forecast=agent_row['forecast'] if safe else row['forecast'],   # the cards show the agents' forecast
                        status='Agents: ' + (agent_row['state'] if safe else 'wait for a safe reading'))
             if dose:
                 order.append((agent_row['priority'] != 'critical',

@@ -24,6 +24,8 @@ async function test() {
   try {
     const [port] = await once(server.stdout, 'data');
     const base = 'http://127.0.0.1:' + String(port).trim();
+    // These checks use the simple rule's exact doses, so they run in its testing mode (the agents decide by default).
+    await fetch(base + '/api/pots/mode', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({mode: 'advise'})});
     browser = await chromium.launch({executablePath: process.env.CHROME_PATH});
     const page = await browser.newPage({viewport: {width: 1100, height: 1000}});
     page.setDefaultTimeout(30000);

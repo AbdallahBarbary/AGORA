@@ -1,4 +1,9 @@
-"""One advisory decision for four real pots, ordered North, East, West, South.
+"""Readings and safety checks for four real pots, ordered North, East, West, South.
+
+The zone agents (pot_agents.py) decide the watering. This module turns each ADC reading into %
+of the calibrated span and applies the checks the agents work within: a missing or invalid reading,
+missing calibration, and the 5-minute soak after a dose. Its own simple threshold rule (water when
+the pot is below or about to cross its stress line) decides only in the testing mode.
 
 The caller supplies a fresh ADC reading per pot at 'now' (Unix seconds).
 Percentages describe the locally measured water span. They only approximate

@@ -50,6 +50,8 @@ async function test() {
       Object.defineProperty(navigator, 'serial', {value: {requestPort: async () => port}});
     });
     const base = 'http://127.0.0.1:'+String(port).trim();
+    // These checks use the simple rule's exact doses, so they run in its testing mode (the agents decide by default).
+    await fetch(base + '/api/pots/mode', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({mode: 'advise'})});
     const pulses = () => page.evaluate(() => window.sent.filter(s => s.startsWith('PULSE')).length);
     const log = () => page.innerText('#watering-log');
     const permit = () => page.innerText('#permit');

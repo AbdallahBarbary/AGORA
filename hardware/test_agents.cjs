@@ -1,7 +1,7 @@
 // Browser test for the zone agents on the pots page. Run from the repository root with Playwright
 // installed, like test_relay.cjs. A private server and a fake Uno; no real pumps.
-// Checks: agents advise beside the current rule, their messages are shown, switching to agents
-// asks first, the agents then run a pulse, and switching back works.
+// Checks: the agents decide by default and show their messages, they run a pulse, the simple rule
+// can be chosen for testing (the agents' decisions are still shown) and switching back works.
 const assert = require('node:assert/strict');
 const {spawn} = require('node:child_process');
 const {once} = require('node:events');
@@ -60,7 +60,7 @@ async function test() {
     assert.equal(await page.isVisible('#agent-controls'), false);   // sample readings: no agents
     await page.click('#connect');
     await page.waitForFunction(() => document.querySelector('#mode').textContent === 'USB live');
-    // Pause first so the current rule doesn't water while the pot is set up.
+    // Pause first so nothing waters while the pot is set up.
     await page.click('#stop');
     await scan(0, '000321', 'Tomato');
     await page.locator('#pot0 summary').first().click();
@@ -68,24 +68,17 @@ async function test() {
       await page.fill('#' + name + '0', String(value));
     await page.locator('#rate0').blur();
 
-    // Agents advise beside the rule and show their conversation.
-    await page.waitForFunction(() => document.querySelector('#agent0').textContent.startsWith('Agents advise: water'));
+    // The agents decide by default and show their conversation.
+    assert.equal(await page.inputValue('#decider'), 'control');
+    await page.waitForFunction(() => document.querySelector('#agent0').textContent.startsWith('Agents decide: water'));
     assert.match(await page.innerText('#agent0'), /water reduced · asked [\d.]+ mL, given 10 mL/);
-    assert.match(await page.innerText('#agent-round'), /Agent round \d+ · next in \d+ min · advising only/);
+    assert.match(await page.innerText('#agent-round'), /Agent round \d+ · next in \d+ min · agents decide/);
+    assert.match(await page.innerText('#reason0'), /^Agents: adjusted/);
     await page.locator('#agent-messages summary').click();
     const feed = await page.innerText('#agent-feed');
     assert.match(feed, /Manager → all agents · Tank 10 mL/);
     assert.match(feed, /North → Manager · North pot \(Tomato\): protective dose/);
     assert.doesNotMatch(feed, / L\b/);
-
-    // Switching to the agents asks first; cancelling keeps the current rule.
-    page.once('dialog', dialog => dialog.dismiss());
-    await page.selectOption('#decider', 'control');
-    await page.waitForFunction(() => document.querySelector('#decider').value === 'advise');
-    page.once('dialog', dialog => dialog.accept());
-    await page.selectOption('#decider', 'control');
-    await page.waitForFunction(() => document.querySelector('#agent0').textContent.startsWith('Agents decide'));
-    assert.match(await page.innerText('#feedback'), /agents now decide/);
 
     // With the agents deciding, resume: the pulse follows the agents' allocation.
     await page.click('#stop');
@@ -95,12 +88,17 @@ async function test() {
     assert.match(sent[0], /^PULSE \d+ 1 1000$/);   // 10 mL at 10 mL/s
     assert.match(await page.innerText('#watering-log'), /Agents: adjusted · requested [\d.]+ mL · allocated 10 mL/);
 
-    // Back to the current rule.
+    // The simple rule can be chosen for testing, with no dialog; the agents' decisions stay visible.
     await page.selectOption('#decider', 'advise');
-    await page.waitForFunction(() => document.querySelector('#agent0').textContent.startsWith('Agents advise'));
+    await page.waitForFunction(() => document.querySelector('#agent0').textContent.startsWith('Agents would:'));
+    assert.match(await page.innerText('#feedback'), /Testing mode: the simple rule decides/);
+    assert.match(await page.innerText('#agent-round'), /testing mode/);
+    await page.selectOption('#decider', 'control');
+    await page.waitForFunction(() => document.querySelector('#agent0').textContent.startsWith('Agents decide'));
+    assert.match(await page.innerText('#feedback'), /agents decide the watering/);
     await page.click('#connect');
     assert.deepEqual(errors, []);
-    console.log('Agent advice, messages, confirmed switch, agent-run pulse and switch back passed.');
+    console.log('Agents decide by default, messages, agent-run pulse, testing mode and switch back passed.');
   } finally {
     server.kill();
     await browser?.close();

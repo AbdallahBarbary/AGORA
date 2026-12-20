@@ -180,7 +180,7 @@ function showAgents(view) {
   if (document.activeElement !== $live('decider')) $live('decider').value = view.mode;
   const r = view.reservations;
   $live('agent-round').textContent = 'Agent round ' + view.round + ' · next in ' + Math.ceil(view.seconds_to_next_round / 60) +
-    ' min · ' + (control ? 'agents decide' : 'advising only') +
+    ' min · ' + (control ? 'agents decide' : 'testing mode: the simple rule decides') +
     (r ? ' · reservations on time ' + r.on_time + ' of ' + r.closed_slots + ', missed ' + r.missed_slots +
          ', moved ' + r.moves + ', unmet ' + r.unmet : '');
   view.pots.forEach((p, i) => {
@@ -188,7 +188,7 @@ function showAgents(view) {
     if (!node) return;
     const amounts = p.requested_ml || p.allocated_ml ? ' · asked ' + ml(p.requested_ml) + ', given ' + ml(p.allocated_ml) : '';
     const wait = p.wait_rounds ? ' · waited ' + p.wait_rounds + ' rounds' : '';   // the reason names any next reserved dose
-    node.textContent = (control ? 'Agents decide: ' : 'Agents advise: ') + (AGENT_STATE[p.state] || p.state) + amounts + wait +
+    node.textContent = (control ? 'Agents decide: ' : 'Agents would: ') + (AGENT_STATE[p.state] || p.state) + amounts + wait +
       (p.recovering ? ' · reading recovering' : '') + '. ' + p.reason;
   });
   const feed = $live('agent-feed');
@@ -205,15 +205,11 @@ function showAgents(view) {
 function setupAgents() {
   $live('decider').onchange = async event => {
     const mode = event.target.value;
-    if (mode === 'control' && !confirm('Let the agents decide the watering?\n\nOnly do this after a measuring cup check with ' +
-        'the agents in control. The 10 mL, 2-second and 5-minute limits and the low-water stop still apply.')) {
-      event.target.value = 'advise';
-      return;
-    }
     try {
       const r = await fetch('/api/pots/mode', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({mode})});
       if (!r.ok) throw Error((await r.json()).error);
-      el('feedback').textContent = mode === 'control' ? 'The agents now decide the watering.' : 'The current rule decides the watering. Agents advise.';
+      el('feedback').textContent = mode === 'control' ? 'The agents decide the watering.' :
+        'Testing mode: the simple rule decides the watering. The agents’ decisions are still shown.';
     } catch (e) {
       el('feedback').textContent = 'Could not change who decides: ' + e.message;
       event.target.value = mode === 'control' ? 'advise' : 'control';

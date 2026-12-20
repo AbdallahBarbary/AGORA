@@ -11,7 +11,7 @@ Every code file, test, web page and hardware file was read before writing this. 
 1. `main` stays untouched until both teammates have checked this branch.
 2. No changes to `AgoraRelay.ino`, the wiring or the USB messages, so nothing needs re-uploading to the Uno.
 3. The browser's saved data (`agora.relay.v1`) is never overwritten or reformatted. The project gets a copy; restoring from it is a separate button that asks first.
-4. The current watering rule keeps control of the pumps until the agents have been compared with it. There is always a switch back.
+4. **The agents decide the watering** (decided 21 December 2026). The simple threshold rule in `pots.py` stays only as a testing option, labelled "Simple rule (testing only)". `pots.py` still converts readings to % and runs the safety checks the agents work within.
 5. Pot safety limits stay: at most 10 mL and 2 seconds per pulse, 5 minutes between pulses on the same pot, one pump at a time, and a stop when the water is low.
 6. Sample, simulated and live data are never mixed in a table, chart or log.
 7. Every result we report comes from a saved, dated file. Failed runs are kept.
@@ -131,10 +131,14 @@ New `pot_log.py`, stored in `agora_pots.sqlite3` (kept out of Git, exported to C
 
 New `pot_agents.py`: one zone agent per pot, the Manager, the message bus and negotiation, working in mL. The traps in section 2 are handled here.
 
-1. **Advise:** the current rule waters. The agents' decisions are saved beside it and shown on the page.
-2. **Compare:** review at least one day of saved decisions together.
-3. **Bench test:** your teammate runs one pump into a measuring cup with the agents in control.
-4. **Control:** switch the agents on from the page. Switching back takes one click.
+**Changed on 21 December 2026: the agents decide by default.** Hardware tests check the hardware; the software decides. The rollout below was replaced:
+
+- The server starts with the agents deciding. The cards show the agents' decisions and forecasts.
+- "Simple rule (testing only)" is a second choice under "Water decided by", for testing the page and pumps with fixed doses. No confirmation dialog either way.
+- The browser tests that check page mechanics with the simple rule's exact doses switch to testing mode at the start.
+- A measuring cup check is still advisable once the pump works, to confirm the real volumes. It no longer decides who waters.
+
+*Replaced plan:* advise first, compare a day of decisions, bench test, then switch the agents on.
 
 Also in this step:
 - Fix the wait counter (problem 4) and count waiting as time below the stress line without water.
@@ -142,6 +146,45 @@ Also in this step:
 - If the server restarts, the agents rebuild their history from the log.
 
 **Done when:** the browser test passes in both modes and one real dose can be traced from reading to next reading.
+
+### Step 3b: the agent looks up its own crop (approved, not built yet)
+
+Placed before step 4 in the order of the design, although step 4 is already built. Today `pot_config` in `pot_agents.py` looks up the crop outside the agent and knows only four crops.
+
+1. **The agent looks up its crop itself.** It perceives the crop name from the pot's tag, as now, and looks it up in a bundled FAO-56 table: depletion fraction p and root depth from Table 22, Kc from Table 12, about 80 crops. It sets its own stress line (100 × (1 − p)), critical line and refill target, and tells the Manager, for example: "North: I'm a tomato pot. FAO-56 says stress below 60%."
+2. **Crop groups for plants FAO-56 doesn't list.** The crop list when registering a tag comes from the table and ends with "Other…". Choosing Other means typing a name, which is only a label, then choosing the closest group:
+
+   | Group | Stress line (about) |
+   |---|---|
+   | Shallow-rooted leafy plants and herbs | 70% |
+   | Fruiting vegetables | 60–70% |
+   | Grains and grasses | 45% |
+   | Dry-tolerant plants | 30% |
+
+   Group values come from FAO-56. The agent says, for example: "Basil isn't in FAO-56. Using the leafy and herbs group: stress below 70%, estimated." The typed name never changes the numbers, so a spelling mistake can't affect watering.
+3. **Keep the names Tomato, Lettuce, Pepper and Wheat exactly,** so tags already registered still match.
+4. **Safe fallback.** A pot with no known crop or group gets an agent that asks for no water, and its card says to choose a crop. This is also evidence for the robustness item.
+
+**Done when:** each agent reports its crop source (table, group or none) to the Manager, the existing four crops give the same stress lines as today, and a pot with an unknown crop never gets water.
+
+**Related gaps, not yet approved**
+- The page can't change the crop of an already-registered tag. It says "Tag already registered. Select Look up tag", and the only workaround is clearing browser data, which also erases calibration. Suggested: a "Change crop" action that asks first, records the change and starts that pot's agent fresh.
+- Suggested: make the project (the server) the main copy of the tag, crop and calibration setup, instead of the browser.
+
+**Hardware note:** your teammate's pump test failed. The relay clicks and its LED lights, but the pump doesn't run (it buzzed at first, later silent). This is a hardware problem, not the code, and it's on hold. It delays only the water-flow trials.
+
+### Step 3c: perception inside the agents, pots.py as a safety guard only (approved, not built yet)
+
+Decided 21 December 2026, on top of "the agents decide by default".
+
+1. **Each zone agent perceives for itself.** Today the round runner gives each agent a percentage already worked out by `pots.assess_pots`. Instead, each agent receives the raw ADC value with its pot's dry, wet and span calibration, converts it to %, checks it and keeps it as a belief. The numbers stay identical: the 10-point wet margin, and rejecting readings past dry and at 0 or 1023.
+2. **Each agent handles its own bad readings.** Today the round runner decides this (skipping the agent, plus the lost, valid_streak and RESUME_AFTER logic). The agent itself will decide "I can't trust this reading, so I ask for no water until two steady rounds", and report fallback or setup as now.
+3. **`pots.py` becomes an outside safety guard.** It only blocks unsafe actions and never allocates water: an invalid or out-of-range reading, missing or too narrow calibration, and the 5-minute soak after a dose. The page and Uno limits stay (10 mL, 2 seconds, one pump, low water). Its simple rule decides only in testing mode. In the presentation, describe it as the safety layer.
+4. **The agent knows about the soak wait,** but the guard enforces it.
+
+**Correction for the record:** the agents didn't refuse water for invalid readings themselves; the round runner did. Delivered water is passed in by the round runner but used by the agent in its own forecast. The 5-minute soak is enforced only by `pots.py` and the Uno.
+
+**Done when:** the agents produce the same numbers as now, each agent's beliefs include its own raw reading and conversion, and in agent mode `pots.py` allocates no water, only blocks.
 
 ### Step 4: time slots and reservations on the pots
 
@@ -198,6 +241,8 @@ New `reservations.py`.
 Each table states the unit, number of trials, spread and change from the first dated run. "Unseen trials" are later runs on the pots, done after the settings are frozen.
 
 **Done when:** one command rebuilds every table from saved files.
+
+**Forecast error on the real pots:** no figures yet, because no pot data has been recorded. A script that computes the one-hour MAE and RMSE from the saved readings is offered but not yet requested.
 
 ### Step 7: physical trials
 

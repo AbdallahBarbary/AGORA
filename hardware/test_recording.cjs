@@ -25,6 +25,8 @@ async function test() {
   try {
     const [port] = await once(server.stdout, 'data');
     const base = 'http://127.0.0.1:' + String(port).trim();
+    // These checks use the simple rule's exact doses, so they run in its testing mode (the agents decide by default).
+    await fetch(base + '/api/pots/mode', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({mode: 'advise'})});
     browser = await chromium.launch({executablePath: process.env.CHROME_PATH});
     const context = await browser.newContext({viewport: {width: 1100, height: 900}});
     const page = await context.newPage();
@@ -81,7 +83,7 @@ async function test() {
     await page.waitForFunction(() => document.querySelector('#watering-log').textContent.includes('Pump ran 400 ms'));
     assert.match(await page.innerText('#rec-status'), /Recording live/);
     await page.waitForFunction(() => !document.querySelector('#rec-outbox').textContent);
-    const events = await csv('events');
+    const events = (await csv('events')).filter(line => !line.includes(',mode,'));   // the testing-mode switch is recorded too
     const kinds = events.slice(1).map(line => line.split(',')[5]);
     assert.deepEqual(kinds, ['pulse-start', 'pulse-end']);
     const traces = events.slice(1).map(line => line.split(',')[7]);

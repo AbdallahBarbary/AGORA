@@ -36,7 +36,15 @@ class PotAgentTests(unittest.TestCase):
         result, view = self.agents.advise(request, deepcopy(rule), now=T0 + at)
         return rule, result, view
 
-    def test_advising_never_changes_the_rules_advice(self):
+    def test_the_agents_decide_by_default(self):
+        self.assertEqual(PotAgents().mode, 'control')
+        rule, result, view = self.run_round([50, 65, 75, 60], 0)
+        self.assertEqual(view['mode'], 'control')
+        self.assertTrue(all(row['status'].startswith('Agents:') for row in result['pots']))
+        self.assertEqual(result['pots'][0]['forecast'], view['pots'][0]['forecast'])   # cards show the agents' forecast
+
+    def test_testing_mode_never_changes_the_rules_advice(self):
+        self.agents.set_mode('advise')
         rule, result, view = self.run_round([50, 65, 75, 60], 0)
         self.assertEqual(result, rule)
         self.assertEqual(view['mode'], 'advise')
@@ -184,16 +192,15 @@ class AgentServerTests(unittest.TestCase):
 
     def test_mode_switch_and_pulse_events_reach_the_agents(self):
         status, answer = self.call('/api/pots', data([50, 65, 75, 60]))
-        self.assertEqual((status, answer['agents']['mode'], answer['agents']['round']), (200, 'advise', 1))
-        self.assertEqual(self.call('/api/pots/mode', {'mode': 'sideways'})[0], 400)
-        self.assertEqual(self.call('/api/pots/mode', {'mode': 'control'}), (200, {'mode': 'control'}))
-        answer = self.call('/api/pots', data([50, 65, 75, 60]))[1]
+        self.assertEqual((status, answer['agents']['mode'], answer['agents']['round']), (200, 'control', 1))
         self.assertEqual((answer['next'], answer['pots'][0]['allocated_ml']), (0, 10))
+        self.assertEqual(self.call('/api/pots/mode', {'mode': 'sideways'})[0], 400)
         event = dict(event_id='p1', kind='pulse-end', pot=0, data={'estimated_ml': 4.0})
         self.assertEqual(self.call('/api/pots/event', event)[1], {'status': 'off'})
         self.call('/api/pots/event', event)
         self.assertEqual(self.call('/api/pots', data([50, 65, 75, 60]))[1]['pots'][0]['allocated_ml'], 6)
         self.assertEqual(self.call('/api/pots/mode', {'mode': 'advise'})[1], {'mode': 'advise'})
+        self.assertEqual(self.call('/api/pots/mode', {'mode': 'control'})[1], {'mode': 'control'})
 
 
 if __name__ == '__main__':

@@ -49,7 +49,10 @@ async function test() {
       Object.defineProperty(navigator,'serial',{value:{requestPort:async()=>port}});
     });
     const base = 'http://127.0.0.1:'+String(port).trim();
-    await page.goto(base+'/',{waitUntil:'domcontentloaded'});
+    // These checks use the simple rule's exact doses, so they run in its testing mode (the agents decide by default).
+    await fetch(base + '/api/pots/mode', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({mode: 'advise'})});
+    // The first load of a fresh browser can take over 5 s on a busy machine.
+    await page.goto(base+'/',{waitUntil:'domcontentloaded',timeout:20000});
     await page.waitForSelector('#scenario option',{state:'attached'});
     assert.equal(await page.locator('#tabletop').count(),0);
     await page.goto(base+'/pots');
