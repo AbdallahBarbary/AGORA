@@ -169,7 +169,7 @@ function setupRecording() {
 
 // ---------- the zone agents ----------
 const AGENT_STATE = {approved: 'water approved', adjusted: 'water reduced', rejected: 'no water this round',
-  deferred: 'deferred to a pot in more need', monitoring: 'monitoring', fallback: 'no valid reading', setup: 'not set up yet', 'no crop': 'no crop'};
+  deferred: 'deferred to a pot in more need', reserved: 'water reserved for this round', monitoring: 'monitoring', fallback: 'no valid reading', setup: 'not set up yet', 'no crop': 'no crop'};
 function showAgents(view) {
   const live = !!view && !preview;
   $live('agent-controls').hidden = $live('agent-messages').hidden = !live;
@@ -177,13 +177,17 @@ function showAgents(view) {
   if (!live) return;
   const control = view.mode === 'control';
   if (document.activeElement !== $live('decider')) $live('decider').value = view.mode;
+  const r = view.reservations;
   $live('agent-round').textContent = 'Agent round ' + view.round + ' · next in ' + Math.ceil(view.seconds_to_next_round / 60) +
-    ' min · ' + (control ? 'agents decide' : 'advising only');
+    ' min · ' + (control ? 'agents decide' : 'advising only') +
+    (r ? ' · reservations on time ' + r.on_time + ' of ' + r.closed_slots + ', missed ' + r.missed_slots +
+         ', moved ' + r.moves + ', unmet ' + r.unmet : '');
   view.pots.forEach((p, i) => {
     const node = $live('agent' + i);
     if (!node) return;
     const amounts = p.requested_ml || p.allocated_ml ? ' · asked ' + ml(p.requested_ml) + ', given ' + ml(p.allocated_ml) : '';
-    const wait = p.wait_rounds ? ' · waited ' + p.wait_rounds + ' rounds' : '';
+    const wait = (p.wait_rounds ? ' · waited ' + p.wait_rounds + ' rounds' : '') +
+      (p.next_slot ? ' · next ' + ml(p.next_ml) + ' reserved for round ' + p.next_slot : '');
     node.textContent = (control ? 'Agents decide: ' : 'Agents advise: ') + (AGENT_STATE[p.state] || p.state) + amounts + wait +
       (p.recovering ? ' · reading recovering' : '') + '. ' + p.reason;
   });
@@ -191,6 +195,10 @@ function showAgents(view) {
   feed.replaceChildren(...view.messages.map(m => {
     const li = document.createElement('li');
     li.textContent = m.sender + ' → ' + (m.recipient === 'all' ? 'all agents' : m.recipient) + ' · ' + m.text;
+    return li;
+  }), ...(r?.changes || []).map(c => {
+    const li = document.createElement('li');
+    li.textContent = 'Reservations · ' + positions[c.pot] + ' · ' + c.text;
     return li;
   }));
 }

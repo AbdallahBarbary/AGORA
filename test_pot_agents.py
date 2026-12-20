@@ -90,7 +90,9 @@ class PotAgentTests(unittest.TestCase):
         self.assertIn('Reading just recovered', first_back['reason'])
         second_back = self.run_round([48, 65, 75, 60], 3 * ROUND_SECONDS)[2]['pots'][0]
         self.assertFalse(second_back['recovering'])
-        self.assertGreater(second_back['allocated_ml'], 0)
+        self.assertGreater(second_back['requested_ml'], 0)
+        # Water now, or a reserved slot if another pot already holds this one.
+        self.assertTrue(second_back['allocated_ml'] > 0 or second_back['next_slot'])
 
     def test_a_newly_calibrated_pot_is_set_up_not_failed(self):
         view = self.run_round([None, None, 75, 60], 0)[2]

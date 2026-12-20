@@ -391,7 +391,8 @@ async function assess() {
   });
   try {
     const r = await fetch('/api/pots',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({pots,now:stamp,budget_ml:budget(),source:preview?'sample':'live',session:liveSession})});
+      body:JSON.stringify({pots,now:stamp,budget_ml:budget(),budget_limit_ml:Math.max(0,Math.min(40,numeric('budget') ?? 0)),
+        source:preview?'sample':'live',session:liveSession})});
     if (!r.ok) throw Error();
     const result = await r.json();
     if (seq !== generation) return;
