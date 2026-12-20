@@ -38,6 +38,7 @@ def pot_advice(data):
     try:
         decided_by='agents' if view and view['mode']=='control' else 'current-rule'
         pot_log.record_advice(data,result,result['trace'],decided_by=decided_by)
+        result['saved_traces']=pot_log.saved_traces(data.get('session'))
         if view and view['round']!=logged_round:
             pot_log.record_round(view,pot_agents.inputs,view['mode'],data.get('session'))
         result['recording']='on'

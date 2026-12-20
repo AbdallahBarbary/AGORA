@@ -93,6 +93,7 @@ class PotLog:
         self.lock = Lock()
         self.last_reading = {}      # (session, pot) -> (time, raw, valid)
         self.last_decision = {}     # (session, pot) -> tuple of the advice fields
+        self.saved_trace = {}       # (session, pot) -> trace of that pot's latest saved reading
         self.recent = {}            # trace -> (data, result, time), the latest KEEP_TRACES
         self.last_trace = int(time.time() * 1000)
         with self._connect() as db:
@@ -136,6 +137,7 @@ class PotLog:
                 changed_decision = changed_reading or self.last_decision.get(key) != advice
                 if changed_reading:
                     self.last_reading[key] = (now, raw, valid)
+                    self.saved_trace[key] = trace
                     reading_rows.append((_utc(now), data.get('now'), session, trace, index, row['crop'], raw,
                                          row['level'], int(valid), row['status']))
                 if changed_decision:
@@ -153,6 +155,11 @@ class PotLog:
                            'forecast, hours_to_stress, requested_ml, allocated_ml, first, budget_ml, status, decided_by) '
                            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', decision_rows)
         return True
+
+    def saved_traces(self, session):
+        """For each pot, the trace of its latest saved reading (what the card's numbers match)."""
+        with self.lock:
+            return [self.saved_trace.get((_text(session, 64), pot)) for pot in range(4)]
 
     # ---------- events from the page ----------
     def record_event(self, event):

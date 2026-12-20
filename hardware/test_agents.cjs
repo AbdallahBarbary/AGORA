@@ -69,7 +69,7 @@ async function test() {
     await page.locator('#rate0').blur();
 
     // Agents advise beside the rule and show their conversation.
-    await page.waitForFunction(() => document.querySelector('#agent0').textContent.startsWith('Agents advise'));
+    await page.waitForFunction(() => document.querySelector('#agent0').textContent.startsWith('Agents advise: water'));
     assert.match(await page.innerText('#agent0'), /water reduced · asked [\d.]+ mL, given 10 mL/);
     assert.match(await page.innerText('#agent-round'), /Agent round \d+ · next in \d+ min · advising only/);
     await page.locator('#agent-messages summary').click();

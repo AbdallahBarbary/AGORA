@@ -319,8 +319,10 @@ class PotAgents:
             if later:
                 reason += f" Next dose of {later[0]['amount']:.1f} mL reserved for round {later[0]['slot']}" + \
                           (' (after its deadline).' if later[0]['late'] else '.')
+            trigger = round(100 * (1 - CROPS[crop].depletion), 6) if crop else None
             pots.append(dict(
                 zone=ZONES[i], crop=crop, state=state, reason=reason,
+                trigger=trigger, target=None if trigger is None else min(100, trigger + REFILL_BAND),
                 level=None if a is None else a['level'], forecast=None if a is None else a['forecast'],
                 requested_ml=_ml(d['amount'] if d else (a or {}).get('amount', 0)),
                 protective_ml=_ml((a or {}).get('minimum_dose', 0)),

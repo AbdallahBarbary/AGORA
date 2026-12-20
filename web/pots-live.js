@@ -19,6 +19,7 @@ function logEvent(kind, pot, data = {}, trace = null) {
     pulseTraces[pot] = trace;
     try { localStorage.setItem(TRACE_KEY, JSON.stringify(pulseTraces)); } catch {}
   }
+  rememberPulse(kind, pot, data, trace);
   outbox.push({event_id: liveSession + '-' + (++eventCount) + '-' + Date.now(), session: liveSession,
                kind, pot, trace, time: Date.now() / 1000, data});
   keepOutbox();
@@ -186,8 +187,7 @@ function showAgents(view) {
     const node = $live('agent' + i);
     if (!node) return;
     const amounts = p.requested_ml || p.allocated_ml ? ' · asked ' + ml(p.requested_ml) + ', given ' + ml(p.allocated_ml) : '';
-    const wait = (p.wait_rounds ? ' · waited ' + p.wait_rounds + ' rounds' : '') +
-      (p.next_slot ? ' · next ' + ml(p.next_ml) + ' reserved for round ' + p.next_slot : '');
+    const wait = p.wait_rounds ? ' · waited ' + p.wait_rounds + ' rounds' : '';   // the reason names any next reserved dose
     node.textContent = (control ? 'Agents decide: ' : 'Agents advise: ') + (AGENT_STATE[p.state] || p.state) + amounts + wait +
       (p.recovering ? ' · reading recovering' : '') + '. ' + p.reason;
   });
@@ -220,5 +220,113 @@ function setupAgents() {
     }
     event.target.blur();
     assess();
+  };
+}
+
+// ---------- pot card details: time, units, target range, water, trend, warnings ----------
+const PULSE_KEY = 'agora.relay.pulses.v1', TREND_EVERY_MS = 60000, TREND_KEEP = 240;
+let lastPulses = {};
+try { lastPulses = JSON.parse(localStorage.getItem(PULSE_KEY)) || {}; } catch {}
+const trends = [0, 1, 2, 3].map(() => ({tag: '', points: []}));   // pots.js (and positions) loads after this file
+const clock = ms => new Date(ms).toLocaleTimeString();
+function rememberPulse(kind, pot, data, trace) {
+  if (pot == null) return;
+  if (kind === 'pulse-end' || kind === 'interrupted' || kind === 'not-started') {
+    lastPulses[pot] = {time: Date.now(), kind, trace, ms: data.pulse_ms, estimated_ml: data.estimated_ml ?? null, measured_ml: null};
+  } else if (kind === 'measured' && lastPulses[pot] && lastPulses[pot].trace === trace) {
+    lastPulses[pot].measured_ml = data.measured_ml;
+  } else return;
+  try { localStorage.setItem(PULSE_KEY, JSON.stringify(lastPulses)); } catch {}
+}
+function addTrend(i, level) {
+  const trend = trends[i];
+  if (trend.tag !== assigned[i]) { trend.tag = assigned[i]; trend.points = []; }
+  if (level == null) return;
+  const last = trend.points.at(-1);
+  if (!last || Date.now() - last.t >= TREND_EVERY_MS) trend.points.push({t: Date.now(), level});
+  trend.points = trend.points.slice(-TREND_KEEP);
+}
+// Moisture over the last four hours, with the stress line and the target band.
+function sparkline(points, trigger, target) {
+  if (points.length < 2) return '<p class="soft small">Trend: collecting readings, one a minute.</p>';
+  const w = 260, h = 64, end = points.at(-1).t, start = Math.min(points[0].t, end - 3600000);
+  const x = t => (w * (t - start) / (end - start || 1)).toFixed(1), y = v => (h - h * Math.max(0, Math.min(100, v)) / 100).toFixed(1);
+  const band = trigger == null ? '' : `<rect x="0" y="${y(target ?? trigger)}" width="${w}" height="${(y(trigger) - y(target ?? trigger)).toFixed(1)}" class="target-band"/>` +
+    `<line x1="0" x2="${w}" y1="${y(trigger)}" y2="${y(trigger)}" class="stress-line"/>`;
+  const line = points.map(p => x(p.t) + ',' + y(p.level)).join(' ');
+  const hours = ((end - start) / 3600000).toFixed(1);
+  return `<svg class="pot-trend" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img"
+    aria-label="Moisture over the last ${hours} hours, from ${pct(points[0].level)} to ${pct(points.at(-1).level)}">${band}
+    <polyline points="${line}" fill="none"/></svg>
+    <p class="soft small">Last ${hours} h: ${pct(points[0].level)} → ${pct(points.at(-1).level)} · shaded band is the target range</p>`;
+}
+function sensorWarning(row, raw, age, pot) {
+  if (raw <= 0 || raw >= 1023) return 'Probe disconnected or shorted (ADC ' + raw + '). No water until it reads normally again.';
+  if (age > 2) return 'Reading is ' + age.toFixed(1) + ' s old. Check the USB connection.';
+  if (row.level == null && /Check probe/.test(row.status))
+    return 'Reading outside this pot’s calibration (ADC ' + raw + '; dry ' + pot.dry + ', drained ' + pot.wet + '). No water until it is back in range.';
+  return '';
+}
+function levelFormula(raw, pot) {
+  if (!Number.isFinite(pot.dry) || !Number.isFinite(pot.wet) || pot.dry === pot.wet) return 'Calibrate the dry and drained readings first.';
+  const level = 100 * (raw - pot.dry) / (pot.wet - pot.dry);
+  return 'Moisture = 100 × (ADC − dry) ÷ (drained − dry) = 100 × (' + raw + ' − ' + pot.dry + ') ÷ (' + pot.wet + ' − ' +
+    pot.dry + ') = ' + level.toFixed(1) + '%' + (level > 100 ? ', shown as 100% (up to 10 points past drained counts as fully wet)' : '') + '.';
+}
+function showLive(result) {
+  positions.forEach((_, i) => {
+    const node = $live('live' + i);
+    if (!node) return;
+    if (preview || !frame) { node.replaceChildren(); return; }
+    const row = result.pots[i], pot = settings.pots[i], raw = frame.raw[i], age = (Date.now() - frame.time) / 1000;
+    const agent = result.agents?.pots?.[i], pulse = lastPulses[i];
+    addTrend(i, row.level);
+    const warning = assigned[i] ? sensorWarning(row, raw, age, pot) : '';
+    node.classList.toggle('stale', !!warning);
+    const lines = [];
+    if (warning) lines.push('<p class="sensor-warning" role="alert">' + esc(warning) + '</p>');
+    lines.push('<p>Read ' + clock(frame.time) + ' (' + age.toFixed(1) + ' s ago) · ADC ' + raw +
+      (row.level == null ? '' : ' → ' + pct(row.level) + ' of the calibrated span') + '</p>');
+    if (row.trigger != null) lines.push('<p>Target range ' + pct(row.trigger) + '–' + pct(agent?.target ?? 100) +
+      ' (stress line to the agents’ refill target)</p>');
+    if (agent) lines.push('<p>Planned: ' + ml(agent.allocated_ml) + ' this round' +
+      (agent.next_slot ? ' · ' + ml(agent.next_ml) + ' reserved for round ' + agent.next_slot : '') + '</p>');
+    if (pulse) lines.push('<p>Last pulse ' + clock(pulse.time) + ' · ' + pulseText(pulse) +
+      (pulse.measured_ml != null ? ' · measured ' + ml(pulse.measured_ml) : '') + '</p>');
+    const saved = result.saved_traces?.[i];
+    if (saved != null) lines.push('<p class="small soft">Saved reading ' + saved + ' · the trace column in the readings and decisions downloads</p>');
+    node.innerHTML = lines.join('') + sparkline(trends[i].points, row.trigger, agent?.target);
+    const formula = $live('formula' + i);
+    if (formula) formula.textContent = levelFormula(raw, pot);
+  });
+}
+function pulseText(pulse) {
+  if (pulse.kind === 'pulse-end') return 'ran ' + pulse.ms + ' ms · estimated ' + (pulse.estimated_ml == null ? 'unknown' : ml(pulse.estimated_ml));
+  if (pulse.kind === 'interrupted') return 'interrupted · volume unknown';
+  return 'not started by the Uno · no water';
+}
+function esc(text) { return String(text).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'})[c]); }
+
+// ---------- check a value against the sensor ----------
+function setupCheck(i) {
+  const box = $live('check' + i);
+  if (!box) return;
+  box.innerHTML = '<p class="soft" id="formula' + i + '">Waiting for a reading.</p>' +
+    '<p class="soft">Check the displayed value another way, for example by weighing the pot or with a handheld meter, and record it.</p>' +
+    '<div class="ctl-row"><label>Your reading (%) <input type="number" id="manual' + i + '" min="0" max="100" step="0.1"></label>' +
+    '<label>Method <select id="manual-method' + i + '"><option value="weighing">Weighing</option>' +
+    '<option value="meter">Handheld meter</option><option value="feel">Finger test</option></select></label>' +
+    '<button class="btn" id="manual-save' + i + '">Record check</button></div><p class="soft" id="manual-result' + i + '" role="status"></p>';
+  $live('manual-save' + i).onclick = () => {
+    const manual = $live('manual' + i).valueAsNumber, row = advice?.result.pots[i];
+    if (!Number.isFinite(manual) || manual < 0 || manual > 100) return note('manual-result' + i, 'Enter your reading as 0–100%.');
+    if (!frame || row?.level == null) return note('manual-result' + i, 'No valid dashboard value to compare right now.');
+    const difference = manual - row.level;
+    logEvent('sensor-check', i, {raw: frame.raw[i], dashboard_level: row.level, manual_level: manual, difference,
+      method: $live('manual-method' + i).value, dry: settings.pots[i].dry, wet: settings.pots[i].wet}, advice.result.trace ?? null);
+    note('manual-result' + i, 'Recorded: dashboard ' + pct(row.level) + ', yours ' + pct(manual) + ' (' +
+      (difference >= 0 ? '+' : '') + difference.toFixed(1) + ' points).');
+    $live('manual' + i).value = '';
+    $live('manual' + i).blur();
   };
 }

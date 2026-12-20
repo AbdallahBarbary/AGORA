@@ -224,6 +224,7 @@ function drawCards() {
       <p id="reason${i}"></p><p class="observation" id="seen${i}"></p>
       <p class="observation" id="response${i}"></p>
       <p class="observation agent-advice" id="agent${i}"></p>
+      <div class="live-card" id="live${i}"></div>
       ${preview ? '<div class="ctl-row">' + field('sample'+i,'Sample moisture %',1) + '</div>' :
         `<details class="disclosure"><summary>Calibrate pot · <span id="raw${i}">Waiting</span></summary>
           <div class="ctl-row">${Object.entries(calibration).map(([k,v]) => field(k+i,v)).join('')}</div>
@@ -234,7 +235,8 @@ function drawCards() {
           <div class="ctl-row">${field('ph'+i,'pH')}${field('ec'+i,'EC (mS/cm)')}
             <button class="btn" id="add${i}">Record</button></div>
           <p id="tests${i}"></p><p id="trend${i}"></p>
-        </details>`}
+        </details>
+        <details class="disclosure"><summary>Check this value</summary><div id="check${i}"></div></details>`}
     </article>`).join('');
   positions.forEach((_, i) => {
     const pot = settings.pots[i];
@@ -265,6 +267,7 @@ function drawCards() {
           new Date(t.time).toLocaleDateString() + ' · pH ' + t.ph + ' · EC ' + t.ec + ' mS/cm').reverse().join(' / ') || 'No soil tests recorded.';
       };
       log();
+      setupCheck(i);
       el('add'+i).onclick = () => {
         const ph = numeric('ph'+i), ec = numeric('ec'+i);
         if (ph == null || ec == null || ph < 0 || ph > 14 || ec < 0) {
@@ -355,7 +358,9 @@ function showDecision(result) {
       ? ' · At stress in about ' + Math.round(p.hours_to_stress * 60) + ' min' : '');
     el('pot'+i).dataset.first = String(i === result.next);
   });
-  showAgents(result.agents);
+  // Display only. A problem here must never stop the advice, and so the watering.
+  try { showAgents(result.agents); } catch (e) { console.error('Agent display failed', e); }
+  try { showLive(result); } catch (e) { console.error('Card details failed', e); }
   const i = result.next;
   el('priority').textContent = i === null ? 'No dose authorized' :
     'First · ' + positions[i] + ' / ' + result.pots[i].crop + ' · ' + ml(result.pots[i].allocated_ml);
