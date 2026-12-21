@@ -149,7 +149,7 @@ class AgentReservationTests(unittest.TestCase):
         north_critical = data([20, 65, 75, 60])
         first = agents.advise(north_critical, assess_pots(north_critical), now=T0)[1]
         self.assertEqual(first['pots'][1]['state'], 'deferred')   # East defers to critical North at first
-        agents.waits[1] = MAX_WAIT_ROUNDS - 1                      # one more dry round makes the limit
+        agents.agents[1].waits = MAX_WAIT_ROUNDS - 1                      # one more dry round makes the limit
         view = agents.advise(north_critical, assess_pots(north_critical), now=T0 + ROUND_SECONDS)[1]
         self.assertEqual(view['pots'][1]['wait_rounds'], MAX_WAIT_ROUNDS)
         east = view['pots'][1]

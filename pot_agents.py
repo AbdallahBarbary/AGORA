@@ -1,9 +1,18 @@
 """The four BDI zone agents and the Manager, running on the real pots. Volumes are in mL.
 
-One zone agent per pot (North, East, West, South). Every ROUND_SECONDS the agents read the latest
-calibrated moisture, share evidence, propose doses, and negotiate with the Manager over the water
-the page allows for this round. The page asks for advice every 1.2 s; between rounds it gets the
-round's decision again.
+One zone agent per pot (North, East, West, South). The agents run themselves by messages:
+
+  1. Each zone agent keeps its own clock. When its next look is due (every ROUND_SECONDS, or as soon
+     as a new pot gives its first valid reading) it asks the Manager for a round.
+  2. The Manager opens the round by announcing the water and its price. Each agent reads its own
+     probe and answers with evidence, or passes if it can't trust the reading.
+  3. When the answers are in, the Manager shares the outlook. Each agent sends its request, or
+     defers. The Manager makes offers, the agents answer, and the Manager decides, books the
+     reservations and chooses which pot is pumped first.
+
+The Manager waits REPLY_TIMEOUT seconds at most for each set of answers, so a silent agent can't
+stall the others. PotAgents only connects them to the outside: it hands over readings, the budget
+and finished pulses, delivers messages, and shows the result. It decides nothing.
 
 The agents decide the watering. Each zone agent turns its own raw probe value into moisture, judges
 whether to trust it, and asks for no water when it can't. pots.safety_problem is an independent
@@ -29,6 +38,7 @@ from crop_table import look_up
 from engine import Config
 from messaging import MessageBus
 from pots import MAX_DOSE_ML, MIN_SPAN_ADC, SOAK_SECONDS, WET_MARGIN, safety_problem
+from negotiation import KIND as NEGOTIATION
 from reservations import HORIZON, MAX_RETRIES, ReservationBook, rank
 
 ZONES = ('North', 'East', 'West', 'South')
@@ -38,6 +48,7 @@ RESUME_AFTER = 2         # valid rounds a pot needs after a lost reading before 
 REFILL_BAND = 15         # ASSUMPTION: refill to this many points above the stress line when water is plentiful
 POT_SENSOR_NOISE = 2.0   # ASSUMPTION: moisture points of probe noise, until measured from the log
 MODES = ('advise', 'control')
+REPLY_TIMEOUT = 5        # seconds the Manager waits for answers before going on without the silent agents
 MAX_WAIT_ROUNDS = 3      # ASSUMPTION: a pot below its stress line this many rounds without water is treated as urgent
 
 # Forecasting over 5-minute rounds: a one-hour look-ahead from at least 15 minutes of readings,
@@ -108,7 +119,9 @@ def _ml(value):
 
 
 class PotZoneAgent(BDIZoneAgent):
-    """A BDI zone agent for one pot. No air sensor, so forecasts use soil readings only."""
+    """A BDI zone agent for one pot. No air sensor, so forecasts use soil readings only.
+
+    It keeps its own clock, reads its own probe, counts its own waiting and reacts to messages."""
 
     def __init__(self, name, crop, group=None):
         super().__init__(name, POT_AGENT_CONFIG, TimedTrendForecaster(POT_AGENT_CONFIG.min_trend_readings,
@@ -127,6 +140,87 @@ class PotZoneAgent(BDIZoneAgent):
         self.lost = False          # lost its reading and has not yet had RESUME_AFTER steady rounds
         self.valid_streak = 0
         self.fallbacks = 0
+        self.pot_rounds = 0
+        # Its own clock, waiting and water.
+        self.cell = f'{name} pot'
+        self.pot, self.page_now, self.now = {}, 0, 0
+        self.next_look_at = self.looked_at = None
+        self.asked = False         # already asked the Manager for a round
+        self.cycle = 0
+        self.last_level = None
+        self.waits = 0             # rounds below its stress line without water
+        self.delivered = self.last_delivered = 0.0
+        self.config = self.draft = self.assessment = self.decision = None
+
+    # ---------- its own clock ----------
+    def sense(self, pot, page_now, now):
+        """The latest probe value and calibration, handed over by the page. Judged at the next look."""
+        self.pot, self.page_now, self.now = pot if isinstance(pot, dict) else {}, page_now, now
+
+    def water_delivered(self, ml):
+        self.delivered += ml
+
+    def look_due(self):
+        return self.next_look_at is None or self.now >= self.next_look_at or self.sees_first_reading(self.pot)
+
+    def tick(self, bus):
+        if not self.asked and self.look_due():
+            self.asked = True
+            bus.send(self.cycle + 1, self.name, MANAGER, 'look', dict(zone=self.name), 'My next look is due. Please open a round.')
+
+    # ---------- reacting to messages ----------
+    def react(self, bus):
+        """Handle the next message. Returns False when there was nothing to do."""
+        inbox = bus.inboxes[self.name]
+        if not inbox:
+            return False
+        message, newest = inbox[0], max(m['cycle'] for m in inbox)
+        kind, cycle = message['kind'], message['cycle']
+        if cycle == newest and kind == 'tank-status':
+            self.look(bus, cycle, message['body']['tank'])
+        elif cycle == newest and kind == 'shared-outlook' and self.draft and self.cycle == cycle:
+            self.keep_asking = {self.cell} if self.waits >= MAX_WAIT_ROUNDS else set()
+            draft, self.draft = self.draft, None
+            draft[2][0]['wait_rounds'] = self.waits
+            self.finalize_proposals(bus, cycle, draft, self.config)
+        elif cycle == newest and kind == NEGOTIATION and self.config:
+            self.respond_to_offer(bus, cycle, self.config)
+        else:
+            if kind == 'decision' and cycle == self.cycle:
+                self.decision = message['body']
+            inbox.pop(0)      # decisions, and anything left from an older round
+        return True
+
+    def look(self, bus, cycle, budget):
+        """A round has opened: read the probe, update beliefs and answer with evidence, or pass."""
+        if self.looked_at is not None and self.now - self.looked_at > GAP_RESET * ROUND_SECONDS:
+            self.forget()
+        if self.last_level is not None and self.trigger is not None:
+            self.waits = self.waits + 1 if self.last_level < self.trigger and self.delivered <= 0 else 0
+        self.cycle, self.looked_at, self.next_look_at, self.asked = cycle, self.now, self.now + ROUND_SECONDS, False
+        self.draft = self.assessment = self.decision = None
+        self.introduce(bus, cycle)
+        usable = self.perceive(self.pot, self.page_now)
+        self.pot_rounds += self.seen_valid
+        self.last_level, self.last_delivered, self.delivered = self.level, self.delivered, 0.0
+        if not usable:
+            self.read_inbox(bus, None)
+            why = self.crop_belief() if self.knowledge is None else f'I can’t use my reading: {self.problem}.'
+            bus.send(cycle, self.name, MANAGER, 'zone-pass', dict(zone=self.name), f'{why} I ask for no water this round.')
+            return
+        self.remember_time(self.now)
+        self.config = pot_config(self, self.capacity_ml, budget)
+        self.pending[self.cell] = self.last_delivered / self.config.litres_per_point
+        self.draft = self.report_evidence(bus, cycle, [dict(id=self.cell, zone=self.name)], {self.cell: self.level}, self.config)
+        self.assessment = self.draft[2][0]
+
+    def forget(self):
+        """Too long without readings: old ones no longer make a trend."""
+        for store in (self.memory, self.predictions, self.pending, self.intentions, self.forecaster.times):
+            store.clear()
+        self.outcome_monitor.reset_window(self.cell)
+        self.seen_valid = self.lost = False
+        self.valid_streak = 0
         self.keep_asking = set()   # cells that have waited too long to defer again
 
     def defer(self, assessment, previous, cycle, peers, outlook):
@@ -232,29 +326,191 @@ class PotZoneAgent(BDIZoneAgent):
         return mine, previous, assessments
 
 
+class PotManager(ManagerAgent):
+    """The Manager on the pots: runs each round from the messages it receives and decides the water."""
+
+    def __init__(self):
+        super().__init__(POT_AGENT_CONFIG)
+        self.unit = 'mL'
+        self.track_waits = False         # each zone agent reports its own waiting
+        self.book = ReservationBook(MAX_DOSE_ML)
+        self.members = set()             # zones with an agent that takes part
+        self.phase = 'idle'              # idle, evidence, proposals or offers
+        self.phase_since = self.opened_at = None
+        self.expected = set()            # zones whose answer this phase needs
+        self.passed = set()
+        self.wanted = False              # an agent asked for a round
+        self.round = self.finished = 0
+        self.budget = self.limit = 0.0
+        self.round_budget = 0.0
+        self.delivered = [0.0] * 4       # mL delivered in this round
+        self.requests, self.decisions, self.silent = {}, {}, []
+        self.outlook = self.negotiation = None
+
+    def sense(self, budget, limit):
+        """Water left in this round's budget, and the full budget of a round."""
+        self.budget, self.limit = budget, limit
+
+    def water_delivered(self, pot, ml):
+        self.delivered[pot] += ml
+        self.book.deliver(pot, self.round, ml)
+
+    # ---------- reacting to messages ----------
+    def react(self, bus, now):
+        """Take in new messages and move the round on if it can. Returns False if nothing changed."""
+        keep = []
+        for m in bus.receive(MANAGER):
+            if m['kind'] == 'look':
+                self.members.add(m['sender'])
+                self.wanted = True
+            elif m['kind'] == 'retire':
+                self.members.discard(m['sender'])
+                self.expected.discard(m['sender'])
+                self.book.release(ZONES.index(m['sender']), self.round, 'the pot’s crop changed')
+                self.wanted = True       # its water can go to the others
+            elif m['cycle'] != self.round or self.phase == 'idle':
+                pass                     # left over from an older round, or too late to count
+            elif m['kind'] == 'zone-pass':
+                self.passed.add(m['sender'])
+            else:
+                keep.append(m)
+        bus.inboxes[MANAGER] = keep
+        if self.phase == 'idle':
+            if not self.wanted:
+                return False
+            self.open_round(bus, now)
+            return True
+        answer = {'evidence': 'zone-evidence', 'proposals': 'zone-status', 'offers': NEGOTIATION}[self.phase]
+        heard = {m['sender'] for m in keep if m['kind'] == answer}
+        missing = self.expected - heard - self.passed
+        if missing and now - self.phase_since < REPLY_TIMEOUT:
+            return False
+        self.silent += sorted(missing)
+        if self.phase == 'evidence':
+            self.share(bus, now, heard)
+        elif self.phase == 'proposals':
+            self.make_offers(bus, now)
+        else:
+            self.negotiation = self.read_responses(bus, self.round, self.conversation, self.competing, self.limits)
+            self.settle(bus)
+        return True
+
+    def wait_for(self, phase, zones, now):
+        self.phase, self.expected, self.phase_since = phase, set(zones), now
+
+    def open_round(self, bus, now):
+        self.round += 1
+        self.wanted, self.opened_at = False, now
+        self.passed, self.requests, self.decisions, self.silent = set(), {}, {}, []
+        self.outlook = self.negotiation = None
+        self.delivered = [0.0] * 4
+        self.round_budget = self.budget
+        # Slots: this round has what is left of the budget; later rounds get the full per-round budget.
+        self.book.close_before(self.round)
+        for later in range(self.round + 1, self.round + HORIZON + MAX_RETRIES + 2):
+            self.book.capacity.setdefault(later, self.limit)
+        self.book.set_capacity(self.round, self.round_budget)
+        self.book.trim(self.round, self.round)
+        self.announce(bus, self.round, self.round_budget)
+        self.wait_for('evidence', self.members, now)
+
+    def share(self, bus, now, zones):
+        for zone in ZONES:
+            if zone not in zones:
+                self.book.release(ZONES.index(zone), self.round, 'no valid reading')
+        if not zones:
+            self.phase, self.finished = 'idle', self.round
+            return
+        self.outlook = self.collect_outlook(bus, self.round_budget, 0.0, 0.0, deliverable=self.round_budget)
+        self.share_outlook(bus, self.round, self.outlook)
+        self.wait_for('proposals', zones, now)
+
+    def make_offers(self, bus, now):
+        """Honour water already reserved for this slot, then offer the rest to the other requests."""
+        asked = [m['body'] for m in bus.inboxes[MANAGER] if m['kind'] == 'recommendation']
+        self.requests = {ZONES.index(r['zone']): r for r in asked}
+        for i in range(4):
+            if i not in self.requests and self.book.active(pot=i):
+                self.book.release(i, self.round, 'the latest reading no longer needs water')
+        self.honoured = {i: sum(r['amount'] - r['delivered'] for r in self.book.active(self.round, i)) for i in range(4)}
+        self.wait_cycles = {r['cell']: r.get('wait_rounds', 0) for r in asked}
+        requests, self.statuses = self.read_proposals(bus)
+        # Pots with a reservation for this slot are already served, so they don't compete again.
+        self.competing = [r for r in requests if self.honoured[ZONES.index(r['zone'])] <= 0]
+        for r in self.competing:
+            if r.get('wait_rounds', 0) >= MAX_WAIT_ROUNDS:
+                r.update(deadline_cycles=0, max_wait=True)      # a long wait counts as urgent
+        self.remaining = max(0.0, self.round_budget - sum(self.honoured.values()))
+        self.limits = PotConfig(round_budget_ml=self.remaining, tick_minutes=ROUND_SECONDS // 60)
+        if self.competing:
+            self.conversation = self.send_offers(bus, self.round, self.competing, self.remaining, self.limits)
+            self.wait_for('offers', {r['zone'] for r in self.competing}, now)
+        else:
+            self.settle(bus)
+
+    def settle(self, bus):
+        """Decide every request, reserve the water and close the round."""
+        review = self.conclude(bus, self.round, self.remaining, self.competing, self.statuses, self.negotiation, config=self.limits)
+        self.decisions = {ZONES.index(d['zone']): d for d in review['decisions']}
+        self.reserve()
+        self.phase, self.finished = 'idle', self.round
+
+    def reserve(self):
+        """Turn this round's allocations into reservations, then book each pot's next dose."""
+        wanting, cycle = [], self.round
+        for i, a in self.requests.items():
+            d = self.decisions.get(i)
+            request = dict(pot=i, priority=a['priority'], wait=a.get('wait_rounds', 0),
+                           latest=None if a.get('deadline_cycles') is None else cycle + max(1, ceil(a['deadline_cycles'])))
+            if d and d['allocated'] > 0:
+                self.book.reserve(dict(request, now=cycle), cycle, min(d['allocated'], MAX_DOSE_ML))
+            given = self.honoured[i] + (d['allocated'] if d else 0.0)
+            request['served'] = given > 0
+            rest = a['amount'] - given
+            if rest > 0.01 and not any(r['slot'] > cycle for r in self.book.active(pot=i)):
+                wanting.append(dict(request, amount=min(rest, MAX_DOSE_ML), earliest=cycle + 1))
+        for request in sorted(wanting, key=rank):
+            self.book.book(request, cycle)
+        self.book.check()
+
+    # ---------- which pot is pumped ----------
+    def released(self, pot):
+        """mL this round's reservations still allow for a pot. Nothing while a round is being decided."""
+        if self.phase != 'idle':
+            return 0.0
+        slot = sum(r['amount'] for r in self.book.items if r['pot'] == pot and r['slot'] == self.round
+                   and r['state'] in ('reserved', 'delivered'))
+        return max(0.0, _ml(slot) - self.delivered[pot])
+
+    def choose_next(self, doses):
+        """Which of the pots that can be watered now goes first: critical, then deadline, then longest wait."""
+        def order(i):
+            r = self.requests.get(i, {})
+            deadline = r.get('deadline_cycles')
+            return (r.get('priority') != 'critical', float('inf') if deadline is None else deadline, -r.get('wait_rounds', 0), i)
+        return min((i for i, dose in doses.items() if dose), key=order, default=None)
+
+
 class PotAgents:
+    """Connects the agents to the page: readings, budget and pulses in, messages delivered, water out."""
+
     def __init__(self):
         self.lock = Lock()
         self.mode = 'control'   # the agents decide; 'advise' (the simple rule) is for testing only
-        self.round = 0
-        self.last_round_at = None
-        self.view = None                 # the latest round, as shown on the page
+        self.round = 0                   # the latest finished round shown on the page
+        self.view = None
         self.agents = [None] * 4
         self.crops = [None] * 4
-        self.delivered = [0.0] * 4       # mL reported delivered since the last round
-        self.delivered_this_round = [0.0] * 4
-        self.waits = [0] * 4             # rounds below the stress line without water
-        self.last_level = [None] * 4
-        self.pot_rounds = 0
+        self.inputs = []                 # the latest round's readings and water, for the log
         self.seen_events = deque(maxlen=500)   # pulse events already counted, so resends don't add water
-        self.inputs = []                        # this round's readings and water, for the log
-        self.book = ReservationBook(MAX_DOSE_ML)
-        self.manager = ManagerAgent(POT_AGENT_CONFIG)
-        self.manager.unit = 'mL'
-        self.manager.track_waits = False
+        self.manager = PotManager()
         self.bus = MessageBus(keep=200)
         for name in (MANAGER, *ZONES):
             self.bus.register(name)
+
+    @property
+    def book(self):
+        return self.manager.book
 
     # ---------- events from the page ----------
     def pulse_result(self, pot, estimated_ml, event_id=None):
@@ -268,10 +524,9 @@ class PotAgents:
                 if event_id in self.seen_events:
                     return
                 self.seen_events.append(event_id)
-            if estimated_ml:
-                self.delivered[pot] += estimated_ml
-                self.delivered_this_round[pot] += estimated_ml
-                self.book.deliver(pot, self.round, estimated_ml)
+            if self.agents[pot]:
+                self.agents[pot].water_delivered(estimated_ml)
+            self.manager.water_delivered(pot, estimated_ml)
 
     def set_mode(self, mode):
         if mode not in MODES:
@@ -280,26 +535,27 @@ class PotAgents:
             self.mode = mode
         return mode
 
-    # ---------- advice ----------
+    # ---------- readings in, decisions out ----------
     def advise(self, data, result, now=None):
-        """Run a round if one is due, then return the agents' view and (in control) the new advice."""
+        """Hand over the latest readings, let the agents talk, and return their view and water."""
         now = time.time() if now is None else now
         if data.get('source') != 'live':
             return result, None
         with self.lock:
-            crops = [self.crop_of(pot) for pot in data['pots']]
-            # A pot's first valid reading (just calibrated) also starts a round, so it doesn't wait 5 minutes.
-            new_reading = any(agent and agent.sees_first_reading(pot) for agent, pot in zip(self.agents, data['pots']))
-            due = (self.last_round_at is None or now - self.last_round_at >= ROUND_SECONDS
-                   or crops != self.crops or new_reading)
-            if due:
-                if self.last_round_at is not None and now - self.last_round_at > GAP_RESET * ROUND_SECONDS:
-                    self.agents = [None] * 4     # too long without readings: start fresh trends
-                self.run_round(data, result, crops, now)
-            view = dict(self.view, mode=self.mode, seconds_to_next_round=max(0, round(ROUND_SECONDS - (now - self.last_round_at))))
-            if self.mode == 'control':
-                result = self.control(data, result)
-            return result, view
+            self.connect(data['pots'])
+            budget, limit = float(data.get('budget_ml') or 0), data.get('budget_limit_ml')
+            self.manager.sense(budget, float(limit) if type(limit) in (int, float) and 0 <= limit <= 1000 else budget)
+            for agent, pot in zip(self.agents, data['pots']):
+                if agent:
+                    agent.sense(pot, data['now'], now)
+            self.exchange(now)
+            if self.view is None or self.manager.finished != self.round:
+                self.round = self.manager.finished
+                self.show(now)
+            looks = [a.next_look_at for a in self.agents if a and a.next_look_at is not None]
+            wait = min(looks) - now if looks else ROUND_SECONDS
+            view = dict(self.view, mode=self.mode, seconds_to_next_round=max(0, round(wait)))
+            return (self.control(data, result) if self.mode == 'control' else result), view
 
     @staticmethod
     def crop_of(pot):
@@ -310,118 +566,51 @@ class PotAgents:
         group = pot.get('crop_group')
         return crop, group if isinstance(group, str) and group else None
 
-    def run_round(self, data, result, crops, now):
-        self.round += 1
-        cycle = self.round
-        self.last_round_at = now
-        budget = float(data.get('budget_ml') or 0)
-        limit = data.get('budget_limit_ml')
-        limit = float(limit) if type(limit) in (int, float) and 0 <= limit <= 1000 else budget
-        # Slots: this round has what is left of the budget; later rounds get the full per-round budget.
-        self.book.close_before(cycle)
-        for later in range(cycle + 1, cycle + HORIZON + MAX_RETRIES + 2):
-            self.book.capacity.setdefault(later, limit)
-        self.book.set_capacity(cycle, budget)
-        self.book.trim(cycle, cycle)
-        for i, crop in enumerate(crops):
-            if crop != self.crops[i]:
-                for r in self.book.active(pot=i):
-                    r['state'] = 'released'
-                self.agents[i] = PotZoneAgent(ZONES[i], *crop) if crop else None
-                self.waits[i], self.last_level[i] = 0, None
-                self.bus.inboxes[ZONES[i]] = []
-            elif self.agents[i] is None and crop:
-                self.agents[i] = PotZoneAgent(ZONES[i], *crop)
-        self.crops = crops
-        for agent in filter(None, self.agents):
-            agent.introduce(self.bus, cycle)
+    def connect(self, pots):
+        """One agent per tagged pot. A new crop on a pot gets a new agent."""
+        for i, crop in enumerate(self.crop_of(pot) for pot in pots):
+            if crop == self.crops[i]:
+                continue
+            if self.agents[i]:
+                self.bus.send(self.manager.round, ZONES[i], MANAGER, 'retire', dict(zone=ZONES[i]), 'My pot’s crop changed. I leave.')
+            self.bus.inboxes[ZONES[i]] = []
+            self.crops[i], self.agents[i] = crop, PotZoneAgent(ZONES[i], *crop) if crop else None
 
-        active, self.inputs = [], []
-        for i, pot in enumerate(data['pots']):
-            agent = self.agents[i]
-            # Waiting: the pot was below its stress line last round and received no water since.
-            if self.last_level[i] is not None and agent is not None and agent.trigger is not None:
-                below = self.last_level[i] < agent.trigger
-                self.waits[i] = self.waits[i] + 1 if below and self.delivered[i] <= 0 else 0
-            valid = agent is not None and agent.perceive(pot, data['now'])
-            level = agent.level if agent is not None else None
-            if agent is not None and agent.seen_valid:
-                self.pot_rounds += 1
-            if valid:
-                agent.remember_time(now)
-                config = pot_config(agent, agent.capacity_ml, budget)
-                cell = f'{ZONES[i]} pot'
-                agent.pending[cell] = self.delivered[i] / config.litres_per_point
-                active.append((i, agent, config, cell, level))
-            self.inputs.append(dict(pot=i, crop=crops[i][0] if crops[i] else None,
-                                    crop_group=crops[i][1] if crops[i] else None, level=level, delivered_ml=self.delivered[i],
-                                    capacity_ml=pot.get('capacity_ml') if isinstance(pot, dict) else None))
-            self.last_level[i] = level
-            self.delivered[i] = 0.0
-        self.delivered_this_round = [0.0] * 4
-        for zone in ZONES:
-            if not any(a[1].name == zone for a in active):
-                self.bus.inboxes[zone] = []
+    def exchange(self, now):
+        """Deliver messages, always in the same order, until nobody has anything left to do."""
+        agents = [a for a in self.agents if a]
+        for agent in agents:
+            agent.tick(self.bus)
+        for _ in range(500):             # far more than a round needs; a stuck agent can't hang the page
+            moved = self.manager.react(self.bus, now)
+            for agent in agents:
+                moved = agent.react(self.bus) or moved
+            if not moved:
+                break
 
-        decisions, assessments, negotiation, outlook = {}, {}, None, None
-        if active:
-            self.manager.announce(self.bus, cycle, budget)
-            drafts = [(i, agent, config, agent.report_evidence(
-                self.bus, cycle, [dict(id=cell, zone=agent.name, row=0, col=i)], {cell: level}, config))
-                for i, agent, config, cell, level in active]
-            first = active[0][2]
-            outlook = self.manager.collect_outlook(self.bus, budget, 0.0, 0.0, deliverable=min(budget, first.pump_budget))
-            self.manager.share_outlook(self.bus, cycle, outlook)
-            for i, agent, config, draft in drafts:
-                agent.keep_asking = {f'{ZONES[i]} pot'} if self.waits[i] >= MAX_WAIT_ROUNDS else set()
-                for a in agent.finalize_proposals(self.bus, cycle, draft, config):
-                    assessments[i] = a
-            for i in range(4):
-                need = assessments[i]['amount'] if i in assessments else 0.0
-                if need <= 0 and self.book.active(pot=i):
-                    self.book.release(i, cycle, 'the latest reading no longer needs water' if i in assessments
-                                      else 'no valid reading')
-            # Water reserved for this slot in an earlier round is honoured first.
-            honoured = {i: sum(r['amount'] - r['delivered'] for r in self.book.active(cycle, i)) for i in range(4)}
-            # Pots with a reservation for this slot are already served, so their requests don't compete
-            # again. Long waits count as urgent.
-            skip = {f'{ZONES[i]} pot' for i, *_ in active if honoured[i] > 0}
-            self.bus.inboxes[MANAGER] = [m for m in self.bus.inboxes[MANAGER]
-                                         if not (m['kind'] == 'recommendation' and m['body']['cell'] in skip)]
-            for m in self.bus.inboxes[MANAGER]:
-                if m['kind'] == 'recommendation':
-                    i = ZONES.index(m['body']['zone'])
-                    if self.waits[i] >= MAX_WAIT_ROUNDS:
-                        m['body']['deadline_cycles'] = 0
-                        m['body']['max_wait'] = True
-            self.manager.wait_cycles = {f'{ZONES[i]} pot': self.waits[i] for i in range(4)}
-            configs = {agent.name: config for _, agent, config, _, _ in active}
-            remaining = max(0.0, budget - sum(honoured.values()))
-            review = self.manager.review(
-                self.bus, cycle, remaining, config=replace(first, round_budget_ml=remaining),
-                negotiate=lambda: [agent.respond_to_offer(self.bus, cycle, configs[agent.name]) for _, agent, *_ in active])
-            decisions = {d['cell']: d for d in review['decisions']}
-            negotiation = review['assessment'].get('negotiation')
-            self.reserve(cycle, assessments, decisions, honoured)
-            for _, agent, *_ in active:      # decisions are read from the review, not the inbox
-                self.bus.inboxes[agent.name] = []
-
-        pots = []
-        for i in range(4):
-            a, crop = assessments.get(i), crops[i]
-            d = decisions.get(f'{ZONES[i]} pot') if a else None
+    def show(self, now):
+        """The finished round, for the page and the log."""
+        manager, cycle, pots = self.manager, self.round, []
+        self.inputs = []
+        for i, agent in enumerate(self.agents):
+            crop = self.crops[i]
+            self.inputs.append(dict(pot=i, crop=crop[0] if crop else None, crop_group=crop[1] if crop else None,
+                                    level=agent.last_level if agent else None, delivered_ml=agent.last_delivered if agent else 0.0,
+                                    capacity_ml=agent.capacity_ml if agent else None))
+            a, d = (agent.assessment if agent and agent.cycle == cycle else None), manager.decisions.get(i)
             intention = (a or {}).get('bdi', {}).get('intention', {})
-            now_slot = sum(r['amount'] for r in self.book.items if r['pot'] == i and r['slot'] == cycle
-                           and r['state'] in ('reserved', 'delivered'))
+            now_slot = manager.released(i)
             later = sorted((r for r in self.book.active(pot=i) if r['slot'] > cycle), key=lambda r: r['slot'])
-            if not crop:
+            if not agent:
                 state, reason = 'no crop', 'No crop assigned to this pot.'
-            elif self.agents[i].knowledge is None:
-                state, reason = 'unknown crop', self.agents[i].crop_belief()
-            elif a is None and not self.agents[i].seen_valid:
-                state, reason = 'setup', f'No valid reading yet: {self.agents[i].problem}.'
+            elif agent.knowledge is None:
+                state, reason = 'unknown crop', agent.crop_belief()
+            elif ZONES[i] in manager.silent:
+                state, reason = 'fallback', 'The agent didn’t answer in time, so the round went on without it.'
+            elif a is None and not agent.seen_valid:
+                state, reason = 'setup', f'No valid reading yet: {agent.problem}.'
             elif a is None:
-                state, reason = 'fallback', (f'I can’t trust this reading: {self.agents[i].problem}. '
+                state, reason = 'fallback', (f'I can’t trust this reading: {agent.problem}. '
                                              f'I ask for no water until {RESUME_AFTER} steady rounds.')
             elif not d and now_slot > 0:
                 made = min(r['made_in'] for r in self.book.items if r['pot'] == i and r['slot'] == cycle)
@@ -430,50 +619,44 @@ class PotAgents:
                 state = d['status'] if d else ('deferred' if a.get('bdi', {}).get('shared_evidence') else 'monitoring')
                 reason = d['reason'] if d else a['rationale']
                 if d and d.get('max_wait'):
-                    reason = f'Waited {self.waits[i]} rounds below its stress line, so it is treated as urgent. ' + reason
+                    reason = f'Waited {agent.waits} rounds below its stress line, so it is treated as urgent. ' + reason
             if later:
                 reason += f" Next dose of {later[0]['amount']:.1f} mL reserved for round {later[0]['slot']}" + \
                           (' (after its deadline).' if later[0]['late'] else '.')
-            agent = self.agents[i]
+            a = a or {}
             pots.append(dict(
                 zone=ZONES[i], crop=crop[0] if crop else None, state=state, reason=reason,
                 trigger=agent.trigger if agent else None, target=agent.target if agent else None,
                 crop_belief=agent.crop_belief() if agent else None,
-                level=None if a is None else a['level'], forecast=None if a is None else a['forecast'],
-                requested_ml=_ml(d['amount'] if d else (a or {}).get('amount', 0)),
-                protective_ml=_ml((a or {}).get('minimum_dose', 0)),
-                allocated_ml=_ml(now_slot), priority=(a or {}).get('priority'),
+                level=a.get('level'), forecast=a.get('forecast'),
+                requested_ml=_ml(d['amount'] if d else a.get('amount', 0)), protective_ml=_ml(a.get('minimum_dose', 0)),
+                allocated_ml=now_slot, priority=a.get('priority'),
                 next_slot=later[0]['slot'] if later else None, next_ml=_ml(later[0]['amount']) if later else 0.0,
-                deadline_rounds=(a or {}).get('deadline_cycles'), wait_rounds=self.waits[i],
+                deadline_rounds=a.get('deadline_cycles'), wait_rounds=agent.waits if agent else 0,
                 goal=intention.get('goal'), transition=intention.get('transition'),
-                negotiation=(a or {}).get('negotiation', {}).get('action'), recovering=bool(a) and agent.lost,
+                negotiation=a.get('negotiation', {}).get('action'), recovering=bool(a) and agent.lost,
                 raw=agent.raw if agent else None, soak_left_s=round(agent.soak_left) if agent else 0))
         messages = sorted((m for m in self.bus.feed if m['cycle'] == cycle), key=lambda m: m['id'])
-        self.view = dict(round=cycle, started=now, budget_ml=budget, pots=pots,
-                         outlook=None if outlook is None else outlook['message'],
-                         negotiation=None if negotiation is None else negotiation['rule'],
-                         fallbacks=sum(a.fallbacks for a in self.agents if a), pot_rounds=self.pot_rounds,
+        agents = [a for a in self.agents if a]
+        self.view = dict(round=cycle, started=now if manager.opened_at is None else manager.opened_at,
+                         budget_ml=manager.round_budget, pots=pots,
+                         outlook=manager.outlook['message'] if manager.outlook else None,
+                         negotiation=manager.negotiation['rule'] if manager.negotiation else None, silent=manager.silent,
+                         fallbacks=sum(a.fallbacks for a in agents), pot_rounds=sum(a.pot_rounds for a in agents),
                          reservations=dict(self.book.metrics(), changes=[e for e in self.book.log if e['slot'] >= cycle][-12:]),
                          messages=[dict(sender=m['sender'], recipient=m['recipient'], kind=m['kind'], text=m['text'])
                                    for m in messages])
 
-    def reserve(self, cycle, assessments, decisions, honoured):
-        """Turn this round's allocations into reservations, then book each pot's next dose."""
-        wanting = []
-        for i, a in assessments.items():
-            d = decisions.get(f'{ZONES[i]} pot')
-            request = dict(pot=i, priority=a['priority'], wait=self.waits[i],
-                           latest=None if a.get('deadline_cycles') is None else cycle + max(1, ceil(a['deadline_cycles'])))
-            if d and d['allocated'] > 0:
-                self.book.reserve(dict(request, now=cycle), cycle, min(d['allocated'], MAX_DOSE_ML))
-            given = honoured[i] + (d['allocated'] if d else 0.0)
-            request['served'] = given > 0
-            rest = a['amount'] - given
-            if rest > 0.01 and not any(r['slot'] > cycle for r in self.book.active(pot=i)):
-                wanting.append(dict(request, amount=min(rest, MAX_DOSE_ML), earliest=cycle + 1))
-        for request in sorted(wanting, key=rank):
-            self.book.book(request, cycle)
-        self.book.check()
+    def control(self, data, result):
+        """The Manager's water for the page. The outside guard can block a pot's dose, never add to it."""
+        budget, rows, doses = float(data.get('budget_ml') or 0), [dict(row) for row in result['pots']], {}
+        for i, (row, shown) in enumerate(zip(rows, self.view['pots'])):
+            safe = not safety_problem(data['pots'][i], data['now'])
+            doses[i] = _ml(min(self.manager.released(i), budget, MAX_DOSE_ML)) if safe else 0.0
+            row.update(requested_ml=shown['requested_ml'], allocated_ml=doses[i],
+                       forecast=shown['forecast'] if safe else row['forecast'],   # the cards show the agents' forecast
+                       status='Agents: ' + (shown['state'] if safe else 'wait for a safe reading'))
+        return dict(result, pots=rows, next=self.manager.choose_next(doses))
 
     def restore(self, rounds, now=None):
         """Rebuild each agent's reading history from logged rounds (oldest first) after a restart.
@@ -493,29 +676,10 @@ class PotAgents:
                     if item['level'] is None or not item.get('capacity_ml'):
                         continue
                     agent = self.agents[i]
-                    history = agent.memory.setdefault(f'{ZONES[i]} pot', [])
                     agent.remember_time(stored['time'])
+                    history = agent.memory.setdefault(agent.cell, [])
                     history.append((item['level'], item['delivered_ml'] / (item['capacity_ml'] / 100)))
                     del history[:-agent.ac.forecast_window]
-                    self.last_level[i] = item['level']
-            self.round = recent[-1]['round']
-            self.last_round_at = recent[-1]['time']
+                    agent.last_level, agent.looked_at = item['level'], stored['time']
+            self.round = self.manager.round = self.manager.finished = recent[-1]['round']
         return len(recent)
-
-    def control(self, data, result):
-        """The agents' water for the page. The outside guard can block a pot's dose, never add to it."""
-        budget = float(data.get('budget_ml') or 0)
-        rows = [dict(row) for row in result['pots']]
-        order = []
-        for i, (row, agent_row) in enumerate(zip(rows, self.view['pots'])):
-            remaining = max(0.0, agent_row['allocated_ml'] - self.delivered_this_round[i])
-            safe = not safety_problem(data['pots'][i], data['now']) and agent_row['state'] != 'fallback'
-            dose = _ml(min(remaining, budget, MAX_DOSE_ML)) if safe else 0.0
-            row.update(requested_ml=agent_row['requested_ml'], allocated_ml=dose,
-                       forecast=agent_row['forecast'] if safe else row['forecast'],   # the cards show the agents' forecast
-                       status='Agents: ' + (agent_row['state'] if safe else 'wait for a safe reading'))
-            if dose:
-                order.append((agent_row['priority'] != 'critical',
-                              agent_row['deadline_rounds'] if agent_row['deadline_rounds'] is not None else float('inf'),
-                              -agent_row['wait_rounds'], i))
-        return dict(result, pots=rows, next=min(order)[-1] if order else None)

@@ -200,9 +200,9 @@ The pot agents' forecaster (`TrendForecaster` in `forecast.py`) fits the trend b
 
 **Done when:** evenly spaced readings give the same forecast as now, and a test with a 12-minute gap recovers the true drying rate.
 
-### Step 3e: the agents run themselves (approved 21 December 2026)
+### Step 3e: the agents run themselves (built 21 December 2026)
 
-Today `PotAgents` runs the round and does some of the agents' work. It should only connect the agents to the outside: deliver readings and pulse results, log, and pass decisions to the page.
+Before this step, `PotAgents` ran the round and did some of the agents' work. Now it should only connect the agents to the outside: deliver readings and pulse results, log, and pass decisions to the page.
 
 1. **Each zone agent keeps its own clock.** It decides when its next look is due, instead of being called every 5 minutes.
 2. **The agents drive the exchange with messages.** Each agent reacts to the messages it receives (evidence, outlook, offers, decisions) instead of being called in a fixed order. The Manager opens a round when requests arrive and closes it when every expected reply is in, or after a timeout, so a silent agent can't stall it.

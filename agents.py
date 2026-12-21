@@ -279,15 +279,24 @@ class ManagerAgent:
 
     def review(self, bus, cycle, tank, *, planner=None, inflow=0.0, config=None, negotiate=None):
         """Read this cycle's recommendations and zone statuses, decide each one, reply to each zone."""
+        recommendations, statuses = self.read_proposals(bus)
+        negotiation = None
+        if negotiate is not None and recommendations:
+            negotiation = self.negotiate(bus, cycle, recommendations, tank, config, negotiate)
+        return self.conclude(bus, cycle, tank, recommendations, statuses, negotiation,
+                             planner=planner, inflow=inflow, config=config)
+
+    def read_proposals(self, bus):
+        """This cycle's requests, with how long each has waited, and the zone statuses."""
         inbox = bus.receive(MANAGER)
         recommendations = [m['body'] for m in inbox if m['kind'] == 'recommendation']
         for request in recommendations:
             request['deferred_cycles'] = self.wait_cycles.get(request['cell'], 0)
             request['accumulated_stress'] = self.stress_history.get(request['cell'], 0.0)
-        statuses = [m['body'] for m in inbox if m['kind'] == 'zone-status']
-        negotiation = None
-        if negotiate is not None and recommendations:
-            negotiation = self.negotiate(bus, cycle, recommendations, tank, config, negotiate)
+        return recommendations, [m['body'] for m in inbox if m['kind'] == 'zone-status']
+
+    def conclude(self, bus, cycle, tank, recommendations, statuses, negotiation, *, planner=None, inflow=0.0, config=None):
+        """Allocate, decide every request and reply to each zone."""
         summary = None
         if planner is None:
             allocations = self.allocate(recommendations, tank, config)
@@ -356,6 +365,11 @@ class ManagerAgent:
         return dict(decisions=decisions, allocations=allocations, assessment=assessment)
 
     def negotiate(self, bus, cycle, requests, tank, config, ask_zones):
+        conversation = self.send_offers(bus, cycle, requests, tank, config)
+        ask_zones()
+        return self.read_responses(bus, cycle, conversation, requests, config)
+
+    def send_offers(self, bus, cycle, requests, tank, config):
         offers = opening_offer(requests, tank, config)
         conversation = f'water-{cycle}'
         deficits = {r['cell']: max(0.0, min(r['minimum_dose'], r['amount'], config.plot_budget) - offers[r['cell']]) for r in requests}
@@ -366,7 +380,9 @@ class ManagerAgent:
                              f"Provisional offer to {zone}: {volume_text(sum(offers[r['cell']] for r in mine), self.unit)}. "
                              'Accept, counter with a protective need, or defer an optional refill.',
                              offers={r['cell']: offers[r['cell']] for r in mine}, peer_shortfall=peer_shortfall)
-        ask_zones()
+        return conversation
+
+    def read_responses(self, bus, cycle, conversation, requests, config):
         by_cell = {r['cell']: r for r in requests}
         rows = []
         for message in bus.receive(MANAGER, NEGOTIATION):

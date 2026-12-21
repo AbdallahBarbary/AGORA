@@ -9,7 +9,7 @@ from pathlib import Path
 
 import server
 from forecast import TrendForecaster
-from pot_agents import GAP_RESET, ROUND_SECONDS, PotAgents, PotZoneAgent, TimedTrendForecaster
+from pot_agents import GAP_RESET, REPLY_TIMEOUT, ROUND_SECONDS, PotAgents, PotZoneAgent, TimedTrendForecaster
 from pot_log import PotLog
 from pots import assess_pots, safety_problem
 
@@ -179,6 +179,60 @@ class PotAgentTests(unittest.TestCase):
         north = view['pots'][0]
         self.assertAlmostEqual((north['level'] - north['forecast']) / 60, .2, places=2)
 
+    def test_each_agent_keeps_its_own_clock(self):
+        self.run_round([50, 65, 75, 60], 0)
+        self.agents.agents[1].next_look_at = T0 + 100     # East wants to look sooner than the others
+        self.assertEqual(self.run_round([50, 65, 75, 60], 99)[2]['round'], 1)
+        view = self.run_round([50, 65, 75, 60], 100)[2]
+        self.assertEqual(view['round'], 2)
+        looks = [m['sender'] for m in view['messages'] if m['kind'] == 'look']
+        self.assertEqual(looks, ['East'])
+        self.assertEqual({a.next_look_at for a in self.agents.agents}, {T0 + 100 + ROUND_SECONDS})   # all joined in
+
+    def silent(self, *phases):
+        """Make East stop answering from the given message kind on."""
+        east, react = self.agents.agents[1], PotZoneAgent.react
+        east.react = lambda bus: (False if bus.inboxes['East'] and bus.inboxes['East'][0]['kind'] in phases else react(east, bus))
+
+    def test_a_silent_agent_cannot_stall_the_round(self):
+        for phase in ('tank-status', 'shared-outlook', 'water-negotiation'):
+            with self.subTest(silent_from=phase):
+                self.agents = PotAgents()
+                self.run_round([50, 65, 75, 60], 0)
+                self.agents.book.release(1, 1, 'test')   # so East has to compete and gets an offer
+                self.silent(phase)
+                _, result, view = self.run_round([50, 65, 75, 60], ROUND_SECONDS)
+                self.assertEqual(view['round'], 1)                       # waiting for East
+                self.assertIsNone(result['next'])                        # and no water meanwhile
+                for later in (REPLY_TIMEOUT - 1, REPLY_TIMEOUT):
+                    _, result, view = self.run_round([50, 65, 75, 60], ROUND_SECONDS + later)
+                self.assertEqual((view['round'], view['silent']), (2, ['East']))
+                self.assertEqual(view['pots'][1]['state'], 'fallback')
+                self.assertGreater(view['pots'][0]['requested_ml'], 0)
+                del self.agents.agents[1].react                          # East answers again
+                view = self.run_round([50, 65, 75, 60], 2 * ROUND_SECONDS + 10)[2]
+                self.assertEqual((view['round'], view['silent']), (3, []))
+                self.assertNotEqual(view['pots'][1]['state'], 'fallback')
+
+    def test_the_manager_chooses_the_pot_and_agents_report_their_own_wait(self):
+        self.run_round([50, 65, 20, 60], 0, budget=40)                   # West is critically dry
+        manager = self.agents.manager
+        self.assertEqual(manager.choose_next({0: 5, 1: 5, 2: 5}), 2)
+        self.assertEqual(manager.choose_next({0: 5, 1: 5, 2: 0}), 0)
+        self.assertIsNone(manager.choose_next({0: 0, 1: 0}))
+        self.run_round([50, 65, 20, 60], ROUND_SECONDS, budget=40)
+        self.assertEqual([a.waits for a in self.agents.agents], [1, 1, 1, 0])
+        self.assertEqual(manager.requests[2]['wait_rounds'], 1)
+
+    def test_clearing_a_tag_updates_the_card_and_frees_its_water(self):
+        self.run_round([50, 65, 75, 60], 0)
+        self.assertTrue(self.agents.book.active(pot=1))
+        view = self.run_round([50, 65, 75, 60], 10, crops=('Tomato', '', 'Pepper', 'Wheat'))[2]
+        self.assertEqual((view['pots'][1]['state'], view['pots'][1]['crop']), ('no crop', None))
+        self.assertFalse(self.agents.book.active(pot=1))
+        view = self.run_round([50, 65, 75, 60], 20, crops=('', '', '', ''))[2]
+        self.assertEqual({p['state'] for p in view['pots']}, {'no crop'})
+
     def test_no_budget_means_no_water(self):
         view = self.run_round([50, 65, 75, 60], 0, budget=0)[2]
         self.assertTrue(all(p['allocated_ml'] == 0 for p in view['pots']))
@@ -236,15 +290,17 @@ class PotAgentTests(unittest.TestCase):
     def test_bad_pulse_reports_are_ignored(self):
         for pot, ml in ((5, 4), (True, 4), (0, -1), (0, 50), (0, None), (0, 'x')):
             self.agents.pulse_result(pot, ml)
-        self.assertEqual(self.agents.delivered, [0.0] * 4)
+        self.assertEqual(self.agents.manager.delivered, [0.0] * 4)
         with self.assertRaises(ValueError):
             self.agents.set_mode('autopilot')
 
     def test_long_gap_starts_fresh_trends(self):
         self.run_round([50, 65, 75, 60], 0)
-        first = self.agents.agents[0]
-        self.run_round([50, 65, 75, 60], (GAP_RESET + 1) * ROUND_SECONDS)
-        self.assertIsNot(self.agents.agents[0], first)
+        self.run_round([50, 65, 75, 60], ROUND_SECONDS)
+        north = self.agents.agents[0]
+        self.assertEqual(len(north.memory['North pot']), 2)
+        self.run_round([50, 65, 75, 60], (GAP_RESET + 2) * ROUND_SECONDS)
+        self.assertEqual(len(north.memory['North pot']), 1)
 
     def test_restore_rebuilds_reading_history_from_the_log(self):
         with tempfile.TemporaryDirectory() as folder:
