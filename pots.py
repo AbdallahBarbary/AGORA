@@ -1,9 +1,10 @@
-"""Readings and safety checks for four real pots, ordered North, East, West, South.
+"""Outside safety guard for four real pots, ordered North, East, West, South, plus a testing rule.
 
-The zone agents (pot_agents.py) decide the watering. This module turns each ADC reading into %
-of the calibrated span and applies the checks the agents work within: a missing or invalid reading,
-missing calibration, and the 5-minute soak after a dose. Its own simple threshold rule (water when
-the pot is below or about to cross its stress line) decides only in the testing mode.
+The zone agents (pot_agents.py) read their own probes and decide the watering. safety_problem() is
+an independent guard around them: it can block a dose (invalid or out-of-range reading, missing or
+too narrow calibration, the 5-minute soak after a dose) and never gives one. assess_pots() is a
+simple threshold rule (water when a pot is below or about to cross its stress line). It decides
+only in the testing mode; otherwise the page uses it just to show readings.
 
 The caller supplies a fresh ADC reading per pot at 'now' (Unix seconds).
 Percentages describe the locally measured water span. They only approximate
@@ -18,6 +19,7 @@ from crop_table import look_up
 
 MAX_DOSE_ML = 10
 SOAK_SECONDS = 300
+SOAK_MESSAGE = 'Wait 5 minutes after watering'
 MIN_SPAN_ADC = 50
 MAX_HISTORY = 512
 HOUR = 3600
@@ -90,6 +92,36 @@ def _ml(value):
     return floor(value * 100 + 1e-9) / 100
 
 
+def _calibrated(pot):
+    """Moisture level and water span from a pot's raw reading, or ValueError."""
+    dry, wet, capacity = pot.get('dry'), pot.get('wet'), pot.get('capacity_ml')
+    if not _adc(dry) or not _adc(wet) or abs(wet - dry) < MIN_SPAN_ADC:
+        raise ValueError('Calibrate dry and wet references')
+    if not _number(capacity, 1, 10000):
+        raise ValueError('Check usable water capacity')
+    return _level(pot.get('raw'), dry, wet), capacity
+
+
+def _soaking(pot, now):
+    last_water = pot.get('last_water_s')
+    if last_water is None:
+        return False
+    if not _number(last_water, 0, now):
+        raise ValueError('Check last watering time')
+    return now - last_water < SOAK_SECONDS
+
+
+def safety_problem(pot, now):
+    """Why this pot must not be watered now, or '' if nothing blocks it. It only ever blocks."""
+    if not isinstance(pot, dict):
+        return 'Check pot settings'
+    try:
+        _calibrated(pot)
+        return SOAK_MESSAGE if _soaking(pot, now) else ''
+    except ValueError as error:
+        return str(error)
+
+
 def _proposal(index, pot, now, row):
     if not isinstance(pot, dict):
         raise ValueError('Check pot settings')
@@ -101,22 +133,13 @@ def _proposal(index, pot, now, row):
         raise ValueError('Select a supported crop')
     trigger = known.stress_line
     row.update(crop=crop, trigger=trigger)
-    dry, wet, capacity = pot.get('dry'), pot.get('wet'), pot.get('capacity_ml')
-    if not _adc(dry) or not _adc(wet) or abs(wet - dry) < MIN_SPAN_ADC:
-        raise ValueError('Calibrate dry and wet references')
-    if not _number(capacity, 1, 10000):
-        raise ValueError('Check usable water capacity')
-    level = _level(pot.get('raw'), dry, wet)
+    level, capacity = _calibrated(pot)
     row['level'] = level
-    last_water = pot.get('last_water_s')
-    if last_water is not None:
-        if not _number(last_water, 0, now):
-            raise ValueError('Check last watering time')
-        if now - last_water < SOAK_SECONDS:
-            row['status'] = 'Wait 5 minutes after watering'
-            return None
+    if _soaking(pot, now):
+        row['status'] = SOAK_MESSAGE
+        return None
 
-    rate = _drying_rate(pot.get('history', []), now, level, dry, wet, last_water)
+    rate = _drying_rate(pot.get('history', []), now, level, pot['dry'], pot['wet'], pot.get('last_water_s'))
     predicted = level if rate is None else max(0.0, level - rate)
     deadline = 0.0 if level <= trigger else (level - trigger) / rate if rate else None
     row.update(forecast=predicted if rate else None, hours_to_stress=deadline)

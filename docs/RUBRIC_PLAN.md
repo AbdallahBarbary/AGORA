@@ -175,7 +175,7 @@ Placed before step 4 in the order of the design, although step 4 is already buil
 
 **Hardware note:** your teammate's pump test failed. The relay clicks and its LED lights, but the pump doesn't run (it buzzed at first, later silent). This is a hardware problem, not the code, and it's on hold. It delays only the water-flow trials.
 
-### Step 3c: perception inside the agents, pots.py as a safety guard only (approved, not built yet)
+### Step 3c: perception inside the agents, pots.py as a safety guard only (built 21 December 2026)
 
 Decided 21 December 2026, on top of "the agents decide by default".
 

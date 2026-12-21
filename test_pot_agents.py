@@ -8,9 +8,9 @@ from copy import deepcopy
 from pathlib import Path
 
 import server
-from pot_agents import GAP_RESET, ROUND_SECONDS, PotAgents
+from pot_agents import GAP_RESET, ROUND_SECONDS, PotAgents, PotZoneAgent
 from pot_log import PotLog
-from pots import assess_pots
+from pots import assess_pots, safety_problem
 
 T0 = 1_800_000_000
 CROPS = ('Tomato', 'Lettuce', 'Pepper', 'Wheat')
@@ -112,6 +112,40 @@ class PotAgentTests(unittest.TestCase):
                 self.assertEqual((view['pots'][0]['state'], view['pots'][0]['allocated_ml']), ('unknown crop', 0))
                 self.assertEqual((result['pots'][0]['allocated_ml'], result['next']), (0, None))
                 self.assertIn('until a crop or group is chosen', view['pots'][0]['reason'])
+
+    def test_the_agent_and_the_guard_agree_on_every_raw_value(self):
+        for dry, wet in ((900, 400), (100, 600), (500, 520)):
+            for raw in (*range(1024), None, True, 512.5, -1, 1024):
+                pot = dict(crop='Tomato', raw=raw, dry=dry, wet=wet, capacity_ml=200)
+                rule = assess_pots(dict(now=T0, budget_ml=10, pots=[pot] + [dict(crop='')] * 3))['pots'][0]['level']
+                level, problem = PotZoneAgent.convert(pot)
+                self.assertEqual(level, rule, (dry, wet, raw))
+                self.assertEqual(level is None, bool(safety_problem(pot, T0)), (dry, wet, raw))
+                self.assertEqual(level is None, bool(problem))
+
+    def test_a_zone_agent_judges_its_own_reading(self):
+        agent = PotZoneAgent('North', 'Tomato')
+        good = data([50, 0, 0, 0])['pots'][0]
+        self.assertTrue(agent.perceive(good, T0))
+        self.assertEqual((agent.raw, agent.level, agent.lost), (650, 50, False))
+        self.assertFalse(agent.perceive(dict(good, raw=0), T0))
+        self.assertEqual((agent.level, agent.problem, agent.lost, agent.fallbacks), (None, 'my probe looks disconnected', True, 1))
+        agent.perceive(good, T0)
+        self.assertTrue(agent.lost)      # one good reading is not enough
+        agent.perceive(dict(good, last_water_s=T0 - 100), T0)
+        self.assertEqual((agent.lost, agent.soak_left), (False, 200))
+
+    def test_the_guard_only_blocks_and_the_rules_amounts_are_never_used(self):
+        request = data([50, 65, 75, 60])
+        rule = assess_pots(request)
+        for row in rule['pots']:
+            row.update(requested_ml=99, allocated_ml=99)
+        result = self.agents.advise(request, dict(rule, next=3), now=T0)[0]
+        self.assertEqual([row['allocated_ml'] for row in result['pots']], [10, 0, 0, 0])
+        self.assertEqual(result['next'], 0)
+        request['pots'][0]['last_water_s'] = T0 - 10
+        result = self.agents.advise(request, assess_pots(request), now=T0 + 20)[0]
+        self.assertEqual((result['pots'][0]['allocated_ml'], result['next']), (0, None))
 
     def test_no_budget_means_no_water(self):
         view = self.run_round([50, 65, 75, 60], 0, budget=0)[2]
