@@ -147,7 +147,9 @@ Also in this step:
 
 **Done when:** the browser test passes in both modes and one real dose can be traced from reading to next reading.
 
-### Step 3b: the agent looks up its own crop (approved, not built yet)
+### Step 3b: the agent looks up its own crop (built 21 December 2026)
+
+Built as described, in `crop_table.py` (87 crops, checked against FAO's page). Kc was left out: on the pots nothing would use it, because the forecast comes from real readings.
 
 Placed before step 4 in the order of the design, although step 4 is already built. Today `pot_config` in `pot_agents.py` looks up the crop outside the agent and knows only four crops.
 

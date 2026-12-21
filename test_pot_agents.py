@@ -80,8 +80,38 @@ class PotAgentTests(unittest.TestCase):
         self.assertTrue(any('Provisional offer to North' in t for t in texts))
         self.assertTrue(any('counter' in t for t in texts))
         self.assertFalse(any(' L.' in t or ' L ' in t for t in texts))
-        self.assertIn('Tank 10 mL', texts[0])
+        self.assertTrue(any('Tank 10 mL' in t for t in texts))
         self.assertLessEqual(sum(p['allocated_ml'] for p in view['pots']), 10)
+
+    def test_each_agent_looks_up_its_crop_and_introduces_itself_once(self):
+        view = self.run_round([50, 65, 75, 60], 0)[2]
+        intro = [m['text'] for m in view['messages'] if m['kind'] == 'crop-profile']
+        self.assertEqual(intro, ['I’m a tomato pot. FAO-56 says stress below 60%.', 'I’m a lettuce pot. FAO-56 says stress below 70%.',
+                                 'I’m a pepper pot. FAO-56 says stress below 70%.', 'I’m a wheat pot. FAO-56 says stress below 45%.'])
+        self.assertEqual([p['trigger'] for p in view['pots']], [60, 70, 70, 45])
+        view = self.run_round([50, 65, 75, 60], ROUND_SECONDS)[2]
+        self.assertFalse(any(m['kind'] == 'crop-profile' for m in view['messages']))
+
+    def test_unlisted_plant_uses_its_group_and_the_typed_name_never_matters(self):
+        for name in ('Basil', 'Bazil', 'tomato??'):
+            with self.subTest(name=name):
+                request = data([50, 65, 75, 60])
+                request['pots'][0].update(crop=name, crop_group='Leafy plants and herbs')
+                view = PotAgents().advise(request, assess_pots(request), now=T0)[1]
+                north = view['pots'][0]
+                self.assertEqual((north['trigger'], north['crop']), (70, name))
+                self.assertIn('leafy plants and herbs group: stress below 70%, estimated', north['crop_belief'])
+                self.assertGreater(north['requested_ml'], 0)
+
+    def test_unknown_crop_never_gets_water(self):
+        for crop, group in (('Basil', None), ('Basil', 'Magic plants'), ('Tomatoe', None)):
+            with self.subTest(crop=crop, group=group):
+                request = data([20, 90, 90, 90])
+                request['pots'][0].update(crop=crop, crop_group=group)
+                result, view = PotAgents().advise(request, assess_pots(request), now=T0)
+                self.assertEqual((view['pots'][0]['state'], view['pots'][0]['allocated_ml']), ('unknown crop', 0))
+                self.assertEqual((result['pots'][0]['allocated_ml'], result['next']), (0, None))
+                self.assertIn('until a crop or group is chosen', view['pots'][0]['reason'])
 
     def test_no_budget_means_no_water(self):
         view = self.run_round([50, 65, 75, 60], 0, budget=0)[2]

@@ -3,6 +3,28 @@ if (location.pathname === '/pots') window.history.replaceState(null,'','/relay')
 const el = id => document.getElementById(id);
 const positions = ['North', 'East', 'West', 'South'];
 const crops = ['Tomato', 'Lettuce', 'Pepper', 'Wheat'];
+// The full FAO-56 list and the groups for unlisted plants come from the server (loadCrops).
+let cropNames = [...crops], cropGroups = {};
+const OTHER = 'Other…';
+function cropOptions(first, selected = '') {
+  const names = selected && !cropNames.includes(selected) ? [selected, ...cropNames] : cropNames;
+  return '<option value="">' + first + '</option>' + names.map(c => '<option>' + esc(c) + '</option>').join('');
+}
+function fillRegister() {
+  const keep = el('register').value;
+  el('register').innerHTML = cropOptions('Look up tag') + '<option>' + OTHER + '</option>';
+  el('register').value = keep;
+  el('other-group').innerHTML = '<option value="">Closest group…</option>' + Object.entries(cropGroups).map(([g, line]) =>
+    '<option value="' + esc(g) + '">' + esc(g) + ' (stress below ' + line + '%)</option>').join('');
+}
+async function loadCrops() {
+  try {
+    const r = await fetch('/api/pots/crops'), data = await r.json();
+    if (!r.ok) return;
+    cropNames = data.crops; cropGroups = data.groups;
+    fillRegister();
+  } catch { /* The four original crops stay available. */ }
+}
 const now = () => Math.floor(Date.now() / 1000);
 const pct = x => x == null ? '—' : Number(x.toFixed(1)) + '%';
 const ml = x => Number(x.toFixed(2)) + ' mL';
@@ -116,7 +138,10 @@ function assign(i, uid) {
 function initReader() {
   el('tags').hidden = false;
   el('station').innerHTML = positions.map((name,i) => '<option value="'+i+'">'+(i+1)+' · '+name+'</option>').join('');
-  el('register').innerHTML = '<option value="">Look up tag</option>'+crops.map(c=>'<option>'+c+'</option>').join('');
+  fillRegister();
+  loadCrops();
+  const showOther = () => { el('other-crop').hidden = el('register').value !== OTHER; };
+  el('register').onchange = showOther;
   el('uid').oninput = () => { settle(); controls(); };
   el('station').onchange = () => { el('uid').value=''; el('uid').focus(); };
   function update(clear) {
@@ -124,7 +149,15 @@ function initReader() {
     if (job || pendingTag) return;
     const i = Number(el('station').value);
     const uid = el('uid').value.trim().toUpperCase();
-    const choice = el('register').value;
+    let choice = el('register').value, group = '';
+    if (choice === OTHER && !clear) {
+      choice = el('other-name').value.trim().slice(0, 40);
+      group = el('other-group').value;
+      if (!choice || !group) {
+        el('scan-result').textContent = 'Type the plant’s name and choose the closest group.';
+        return;
+      }
+    }
     const note = el('scan-result');
     const registry = preview ? practice : settings.registry;
     if (!clear && !/^[A-Z0-9]{1,32}$/.test(uid)) {
@@ -138,7 +171,7 @@ function initReader() {
         'Unknown tag. Select its crop and press Assign tag again.';
       return;
     }
-    if (!clear && !found) registry[uid] = {crop:choice,tests:[]};
+    if (!clear && !found) registry[uid] = group ? {crop:choice,group,tests:[]} : {crop:choice,tests:[]};
     if (!clear) {
       const old = assigned.indexOf(uid);
       if (old >= 0 && old !== i) {
@@ -149,6 +182,7 @@ function initReader() {
     const id = clear ? '' : uid;
     if (preview) {
       assigned[i] = id;
+      if (!clear) el('crop'+i).innerHTML = cropOptions('Confirm crop…', registry[id].crop);
       el('crop'+i).value = clear ? '' : registry[id].crop;
       positions.forEach((_,j) => { el('tag'+j).textContent = assigned[j]; });
     } else {
@@ -159,7 +193,8 @@ function initReader() {
     }
     note.textContent = (preview ? 'Practice only · ' : '') + positions[i] +
       (clear ? ' cleared.' : ' · '+ registry[id].crop+' · '+uid);
-    el('register').value = el('uid').value = '';
+    el('register').value = el('uid').value = el('other-name').value = '';
+    showOther();
     el('uid').blur();
     assess();
   }
@@ -211,7 +246,7 @@ function drawCards() {
     <article class="card" id="pot${i}">
       <div class="card-head"><h2>${zone}<span>Pot ${i + 1} · A${i} / D${2 + i}</span></h2>
         <span id="tag${i}"></span><select aria-label="Confirm crop for pot ${i + 1}" id="crop${i}">
-          <option value="">Confirm crop…</option>${crops.map(c => '<option>' + c + '</option>').join('')}
+          ${cropOptions('Confirm crop…', preview ? crops[i] : settings.registry[assigned[i]]?.crop)}
         </select>
       </div>
       <div class="card-head"><strong class="value" id="level${i}">—</strong><span class="soft" id="line${i}"></span></div>
@@ -392,7 +427,7 @@ async function assess() {
       history[i].push([stamp,raw]);
       history[i] = history[i].slice(-241);
     }
-    return {crop,raw,dry:p.dry,wet:p.wet,capacity_ml:p.capacity_ml,last_water_s:Math.max(p.last_water_s || 0, settings.registry[assigned[i]]?.last || 0),history:history[i]};
+    return {crop,crop_group:settings.registry[assigned[i]]?.group,raw,dry:p.dry,wet:p.wet,capacity_ml:p.capacity_ml,last_water_s:Math.max(p.last_water_s || 0, settings.registry[assigned[i]]?.last || 0),history:history[i]};
   });
   try {
     const r = await fetch('/api/pots',{method:'POST',headers:{'Content-Type':'application/json'},

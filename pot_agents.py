@@ -25,7 +25,7 @@ import time
 
 from agents import AgentConfig, ManagerAgent, MANAGER
 from bdi import BDIZoneAgent
-from crop_profiles import PROFILES
+from crop_table import look_up
 from engine import Config
 from forecast import TrendForecaster
 from messaging import MessageBus
@@ -33,7 +33,6 @@ from pots import MAX_DOSE_ML
 from reservations import HORIZON, MAX_RETRIES, ReservationBook, rank
 
 ZONES = ('North', 'East', 'West', 'South')
-CROPS = {profile.name: profile for profile in PROFILES.values()}
 ROUND_SECONDS = 300      # one decision round; matches the pumps' 5-minute pause
 GAP_RESET = 3            # missed rounds after which old readings no longer make a trend
 RESUME_AFTER = 2         # valid rounds a pot needs after a lost reading before it may ask for water
@@ -68,9 +67,8 @@ class PotConfig(Config):
         return self.max_dose_ml
 
 
-def pot_config(crop, capacity_ml, budget_ml):
-    trigger = round(100 * (1 - CROPS[crop].depletion), 6)
-    return PotConfig(trigger=trigger, critical=trigger / 2, target=min(100, trigger + REFILL_BAND),
+def pot_config(agent, capacity_ml, budget_ml):
+    return PotConfig(trigger=agent.trigger, critical=agent.trigger / 2, target=agent.target,
                      sensor_noise=POT_SENSOR_NOISE, soil_dropout_rate=0, tick_minutes=ROUND_SECONDS // 60,
                      capacity_ml=capacity_ml, round_budget_ml=budget_ml)
 
@@ -82,9 +80,14 @@ def _ml(value):
 class PotZoneAgent(BDIZoneAgent):
     """A BDI zone agent for one pot. No air sensor, so forecasts use soil readings only."""
 
-    def __init__(self, name, crop):
+    def __init__(self, name, crop, group=None):
         super().__init__(name, POT_AGENT_CONFIG, TrendForecaster(POT_AGENT_CONFIG.min_trend_readings), crop_name=crop)
         self.unit = 'mL'
+        # The agent looks up what it is growing and sets its own goals from it.
+        self.knowledge = look_up(crop, group)
+        self.trigger = self.knowledge.stress_line if self.knowledge else None
+        self.target = min(100, self.trigger + REFILL_BAND) if self.knowledge else None
+        self.introduced = False
         self.keep_asking = set()   # cells that have waited too long to defer again
 
     def defer(self, assessment, previous, cycle, peers, outlook):
@@ -93,6 +96,23 @@ class PotZoneAgent(BDIZoneAgent):
             assessment['rationale'] = 'Waited too long to defer again; asking for water. ' + assessment['rationale']
             return
         super().defer(assessment, previous, cycle, peers, outlook)
+
+    def crop_belief(self):
+        k = self.knowledge
+        if k is None:
+            return f'I don’t know the crop “{self.crop_name}”. I ask for no water until a crop or group is chosen.'
+        if k.source == 'group':
+            return (f'No FAO-56 entry chosen for {k.name.lower()}. Using the {k.group.lower()} group: '
+                    f'stress below {self.trigger:g}%, estimated.')
+        return f'I’m a {k.name.lower()} pot. FAO-56 says stress below {self.trigger:g}%.'
+
+    def introduce(self, bus, cycle):
+        """Tell the Manager once what this pot grows and where that knowledge came from."""
+        if not self.introduced:
+            self.introduced = True
+            bus.send(cycle, self.name, MANAGER, 'crop-profile',
+                     dict(zone=self.name, crop=self.crop_name, stress_line=self.trigger,
+                          source=self.knowledge.source if self.knowledge else 'unknown'), self.crop_belief())
 
     def read_inbox(self, bus, config):
         # Take the Manager's price only. Water counts as received when the page reports a
@@ -179,7 +199,7 @@ class PotAgents:
         if data.get('source') != 'live':
             return result, None
         with self.lock:
-            crops = [row['crop'] if row['crop'] in CROPS else None for row in result['pots']]
+            crops = [self.crop_of(pot) for pot in data['pots']]
             # A pot's first valid reading (just calibrated) also starts a round, so it doesn't wait 5 minutes.
             new_reading = any(crop and row['level'] is not None and not self.seen_valid[i]
                               for i, (crop, row) in enumerate(zip(crops, result['pots'])))
@@ -193,6 +213,15 @@ class PotAgents:
             if self.mode == 'control':
                 result = self.control(data, result)
             return result, view
+
+    @staticmethod
+    def crop_of(pot):
+        """The crop name and group on the pot's tag, or None if the pot has no crop."""
+        crop = pot.get('crop') if isinstance(pot, dict) else None
+        if not isinstance(crop, str) or not crop.strip():
+            return None
+        group = pot.get('crop_group')
+        return crop, group if isinstance(group, str) and group else None
 
     def run_round(self, data, result, crops, now):
         self.round += 1
@@ -211,13 +240,15 @@ class PotAgents:
             if crop != self.crops[i]:
                 for r in self.book.active(pot=i):
                     r['state'] = 'released'
-                self.agents[i] = PotZoneAgent(ZONES[i], crop) if crop else None
+                self.agents[i] = PotZoneAgent(ZONES[i], *crop) if crop else None
                 self.waits[i], self.valid_streak[i], self.lost[i], self.last_level[i] = 0, 0, False, None
                 self.seen_valid[i] = False
                 self.bus.inboxes[ZONES[i]] = []
             elif self.agents[i] is None and crop:
-                self.agents[i] = PotZoneAgent(ZONES[i], crop)
+                self.agents[i] = PotZoneAgent(ZONES[i], *crop)
         self.crops = crops
+        for agent in filter(None, self.agents):
+            agent.introduce(self.bus, cycle)
 
         active, self.inputs = [], []
         for i, (pot, row) in enumerate(zip(data['pots'], result['pots'])):
@@ -238,11 +269,12 @@ class PotAgents:
             if agent is not None and self.seen_valid[i]:
                 self.pot_rounds += 1
             if valid:
-                config = pot_config(agent.crop_name, pot['capacity_ml'], budget)
+                config = pot_config(agent, pot['capacity_ml'], budget)
                 cell = f'{ZONES[i]} pot'
                 agent.pending[cell] = self.delivered[i] / config.litres_per_point
                 active.append((i, agent, config, cell, row['level']))
-            self.inputs.append(dict(pot=i, crop=crops[i], level=row['level'], delivered_ml=self.delivered[i],
+            self.inputs.append(dict(pot=i, crop=crops[i][0] if crops[i] else None,
+                                    crop_group=crops[i][1] if crops[i] else None, level=row['level'], delivered_ml=self.delivered[i],
                                     capacity_ml=pot.get('capacity_ml') if isinstance(pot, dict) else None))
             self.last_level[i] = row['level']
             self.delivered[i] = 0.0
@@ -308,6 +340,8 @@ class PotAgents:
             later = sorted((r for r in self.book.active(pot=i) if r['slot'] > cycle), key=lambda r: r['slot'])
             if not crop:
                 state, reason = 'no crop', 'No crop assigned to this pot.'
+            elif self.agents[i].knowledge is None:
+                state, reason = 'unknown crop', self.agents[i].crop_belief()
             elif a is None and not self.seen_valid[i]:
                 state, reason = 'setup', 'No valid reading yet. Calibrate this pot and check its probe.'
             elif a is None:
@@ -323,10 +357,11 @@ class PotAgents:
             if later:
                 reason += f" Next dose of {later[0]['amount']:.1f} mL reserved for round {later[0]['slot']}" + \
                           (' (after its deadline).' if later[0]['late'] else '.')
-            trigger = round(100 * (1 - CROPS[crop].depletion), 6) if crop else None
+            agent = self.agents[i]
             pots.append(dict(
-                zone=ZONES[i], crop=crop, state=state, reason=reason,
-                trigger=trigger, target=None if trigger is None else min(100, trigger + REFILL_BAND),
+                zone=ZONES[i], crop=crop[0] if crop else None, state=state, reason=reason,
+                trigger=agent.trigger if agent else None, target=agent.target if agent else None,
+                crop_belief=agent.crop_belief() if agent else None,
                 level=None if a is None else a['level'], forecast=None if a is None else a['forecast'],
                 requested_ml=_ml(d['amount'] if d else (a or {}).get('amount', 0)),
                 protective_ml=_ml((a or {}).get('minimum_dose', 0)),
@@ -372,11 +407,11 @@ class PotAgents:
         with self.lock:
             for stored in recent:
                 for item in stored['inputs']:
-                    i, crop = item['pot'], item['crop']
-                    if crop not in CROPS:
+                    i, crop = item['pot'], (item['crop'], item.get('crop_group'))
+                    if look_up(*crop) is None:
                         continue
                     if self.crops[i] != crop:
-                        self.crops[i], self.agents[i] = crop, PotZoneAgent(ZONES[i], crop)
+                        self.crops[i], self.agents[i] = crop, PotZoneAgent(ZONES[i], *crop)
                     if item['level'] is None or not item.get('capacity_ml'):
                         continue
                     agent = self.agents[i]

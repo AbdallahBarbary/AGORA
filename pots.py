@@ -13,10 +13,9 @@ The simulator's weather, plot areas and assumed deliveries never enter here.
 from math import floor
 
 from agents import ManagerAgent
-from crop_profiles import PROFILES
+from crop_table import look_up
 
 
-CROPS = {profile.name: profile for profile in PROFILES.values()}
 MAX_DOSE_ML = 10
 SOAK_SECONDS = 300
 MIN_SPAN_ADC = 50
@@ -97,9 +96,10 @@ def _proposal(index, pot, now, row):
     crop = pot.get('crop')
     if crop == '':
         raise ValueError('No crop selected')
-    if not isinstance(crop, str) or crop not in CROPS:
+    known = look_up(crop, pot.get('crop_group'))
+    if known is None:
         raise ValueError('Select a supported crop')
-    trigger = round(100 * (1 - CROPS[crop].depletion), 6)
+    trigger = known.stress_line
     row.update(crop=crop, trigger=trigger)
     dry, wet, capacity = pot.get('dry'), pot.get('wet'), pot.get('capacity_ml')
     if not _adc(dry) or not _adc(wet) or abs(wet - dry) < MIN_SPAN_ADC:

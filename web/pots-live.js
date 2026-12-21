@@ -170,7 +170,7 @@ function setupRecording() {
 
 // ---------- the zone agents ----------
 const AGENT_STATE = {approved: 'water approved', adjusted: 'water reduced', rejected: 'no water this round',
-  deferred: 'deferred to a pot in more need', reserved: 'water reserved for this round', monitoring: 'monitoring', fallback: 'no valid reading', setup: 'not set up yet', 'no crop': 'no crop'};
+  deferred: 'deferred to a pot in more need', reserved: 'water reserved for this round', monitoring: 'monitoring', fallback: 'no valid reading', setup: 'not set up yet', 'unknown crop': 'choose a crop', 'no crop': 'no crop'};
 function showAgents(view) {
   const live = !!view && !preview;
   $live('agent-controls').hidden = $live('agent-messages').hidden = !live;
@@ -285,6 +285,7 @@ function showLive(result) {
       (row.level == null ? '' : ' → ' + pct(row.level) + ' of the calibrated span') + '</p>');
     if (row.trigger != null) lines.push('<p>Target range ' + pct(row.trigger) + '–' + pct(agent?.target ?? 100) +
       ' (stress line to the agents’ refill target)</p>');
+    if (agent?.crop_belief) lines.push('<p>' + esc(agent.crop_belief) + '</p>');
     if (agent) lines.push('<p>Planned: ' + ml(agent.allocated_ml) + ' this round' +
       (agent.next_slot ? ' · ' + ml(agent.next_ml) + ' reserved for round ' + agent.next_slot : '') + '</p>');
     if (pulse) lines.push('<p>Last pulse ' + clock(pulse.time) + ' · ' + pulseText(pulse) +

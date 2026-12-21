@@ -9,6 +9,7 @@ from run_store import RunStore
 from pots import assess_pots
 from pot_log import PotLog
 from pot_agents import PotAgents
+from crop_table import GROUPS, TABLE
 import sqlite3
 
 DEFAULT_POLICY = 'bdi'
@@ -52,6 +53,8 @@ def _pot_log_get(handler):
     path=handler.path
     if not path.startswith('/api/pots/'):
         return False
+    if path=='/api/pots/crops':
+        handler.respond({'crops':sorted(TABLE),'groups':{g:round(100*(1-p),6) for g,p in GROUPS.items()}}); return True
     if pot_log is None:
         handler.respond({'error':'Recording is off. Start the dashboard with: python server.py'},503); return True
     try:
