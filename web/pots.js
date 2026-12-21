@@ -120,7 +120,7 @@ function record(i, text) {
   save();
 }
 function automatic() {
-  return !paused && Date.now()>=readyAfter && !document.activeElement?.matches('#tags input,#tags select,#pots input,#budget');
+  return !paused && Date.now()>=readyAfter && !document.activeElement?.matches('#tags input,#tags select,#pots input,#budget,#tank-ml');
 }
 function assign(i, uid) {
   const p = settings.pots[i];
@@ -232,7 +232,7 @@ function endPulse(ok) {
   job = null;
   refusals = 0;
   settings.locked = !ok;
-  logEvent(ok ? 'pulse-end' : 'interrupted',p.i,{pulse_ms:p.ms,estimated_ml:ok ? p.amount : null,
+  logEvent(ok ? 'pulse-end' : 'interrupted',p.i,{pulse_ms:p.ms,estimated_ml:ok ? p.amount : null,planned_ml:p.amount,
     result:ok ? 'complete' : 'stopped by the Uno'},p.trace);
   record(p.i,p.reason+' · '+(ok ? 'Pump ran '+p.ms+' ms · estimated '+ml(p.amount) : 'Interrupted · volume unknown'));
   el('feedback').textContent = positions[p.i] + (ok ?
@@ -485,7 +485,7 @@ function plan(fresh = false) {
 }
 function controls() {
   if (preview) return;
-  document.querySelectorAll('#setup input, #pots input, #pots select, #budget').forEach(input => {
+  document.querySelectorAll('#setup input, #pots input, #pots select, #budget, #tank-ml, #tank-set').forEach(input => {
     input.disabled = !!job;
   });
   positions.forEach((_,i) => el('crop'+i).disabled = true);
@@ -505,7 +505,7 @@ function write(command) {
 function stop(message) {
   if (serial && frame) write('STOP');
   if (job) {
-    logEvent('interrupted',job.i,{pulse_ms:job.ms,estimated_ml:null,result:message},job.trace);
+    logEvent('interrupted',job.i,{pulse_ms:job.ms,estimated_ml:null,planned_ml:job.amount,result:message},job.trace);
     record(job.i,message+' Volume unknown. Inspect the line.');
     job = null;
     el('feedback').textContent = message + ' Withdrawal unverified. Inspect the line before retrying.';

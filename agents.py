@@ -329,16 +329,7 @@ class ManagerAgent:
                 self.wait_cycles[cell] = self.wait_cycles.get(cell, 0) + 1 if d['allocated'] < min(d['amount'], d.get('minimum_dose', d['amount'])) - 1e-8 else 0
             self.stress_history[cell] = self.stress_history.get(cell, 0.0) + d.get('stress', 0.0)
             if 'minimum_dose' in d:
-                deadline = d['deadline_cycles']
-                timing = 'already at its stress line' if deadline == 0 else ('no falling trend' if deadline is None else f'estimated stress in {deadline * config.tick_minutes / 60:.1f} h')
-                rule = ('Severe crop stress: protective water first.' if d['priority'] == 'critical' else
-                        'Protective need ranked by deadline and stress reduction per litre.' if d['minimum_dose'] > 0 else
-                        'Optional refill after protective needs.')
-                d['reason'] = (f"{d['crop']}: {timing}; protection {volume_text(d['minimum_dose'], self.unit)}. {rule} "
-                               f"Authorized {volume_text(d['allocated'], self.unit)}. " +
-                               ('The tank is empty.' if tank <= 1e-8 else
-                                'Plot delivery limit reached.' if config and d['allocated'] >= config.plot_budget - 1e-8 else
-                                'Available delivery went to higher-ranked needs.' if d['allocated'] < d['amount'] - 1e-8 else 'Request covered.'))
+                d['reason'] = self.explain(d, tank, config)
             if d.get('negotiation_action'):
                 d['reason'] += f" Negotiation response: {d['negotiation_action']}; reconsider unmet needs next cycle."
             bus.send(cycle, MANAGER, d['zone'], 'decision', d,
@@ -364,13 +355,29 @@ class ManagerAgent:
             assessment['irrigation_plan'] = summary
         return dict(decisions=decisions, allocations=allocations, assessment=assessment)
 
+    def explain(self, d, tank, config):
+        """Why a crop request got the water it did."""
+        deadline = d['deadline_cycles']
+        timing = 'already at its stress line' if deadline == 0 else ('no falling trend' if deadline is None else f'estimated stress in {deadline * config.tick_minutes / 60:.1f} h')
+        rule = ('Severe crop stress: protective water first.' if d['priority'] == 'critical' else
+                'Protective need ranked by deadline and stress reduction per litre.' if d['minimum_dose'] > 0 else
+                'Optional refill after protective needs.')
+        return (f"{d['crop']}: {timing}; protection {volume_text(d['minimum_dose'], self.unit)}. {rule} "
+                f"Authorized {volume_text(d['allocated'], self.unit)}. " +
+                ('The tank is empty.' if tank <= 1e-8 else
+                 'Plot delivery limit reached.' if config and d['allocated'] >= config.plot_budget - 1e-8 else
+                 'Available delivery went to higher-ranked needs.' if d['allocated'] < d['amount'] - 1e-8 else 'Request covered.'))
+
+    def opening_offers(self, requests, tank, config):
+        return opening_offer(requests, tank, config)
+
     def negotiate(self, bus, cycle, requests, tank, config, ask_zones):
         conversation = self.send_offers(bus, cycle, requests, tank, config)
         ask_zones()
         return self.read_responses(bus, cycle, conversation, requests, config)
 
     def send_offers(self, bus, cycle, requests, tank, config):
-        offers = opening_offer(requests, tank, config)
+        offers = self.opening_offers(requests, tank, config)
         conversation = f'water-{cycle}'
         deficits = {r['cell']: max(0.0, min(r['minimum_dose'], r['amount'], config.plot_budget) - offers[r['cell']]) for r in requests}
         for zone in dict.fromkeys(r['zone'] for r in requests):

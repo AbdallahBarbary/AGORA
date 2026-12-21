@@ -173,7 +173,9 @@ const AGENT_STATE = {approved: 'water approved', adjusted: 'water reduced', reje
   deferred: 'deferred to a pot in more need', reserved: 'water reserved for this round', monitoring: 'monitoring', fallback: 'no valid reading', setup: 'not set up yet', 'unknown crop': 'choose a crop', 'no crop': 'no crop'};
 function showAgents(view) {
   const live = !!view && !preview;
-  $live('agent-controls').hidden = $live('agent-messages').hidden = !live;
+  $live('agent-controls').hidden = $live('agent-messages').hidden = $live('tank-panel').hidden = !live;
+  showStory(live && view.mode === 'control' ? view.story : null);
+  if (live) showTank(view.tank);
   positions.forEach((_, i) => { const node = $live('agent' + i); if (node && !live) node.textContent = ''; });
   if (!live) return;
   const control = view.mode === 'control';
@@ -202,7 +204,51 @@ function showAgents(view) {
     return li;
   }));
 }
+// What the agents did when a pot got wetter without the pump.
+function showStory(story) {
+  const node = $live('agent-story'), text = story ? clock(story.at * 1000) + ' ' + story.text : '';
+  node.hidden = !story;
+  if (node.textContent === text) return;      // screen readers announce it once
+  const time = document.createElement('small');
+  time.textContent = story ? clock(story.at * 1000) + ' ' : '';
+  node.replaceChildren(...(story ? [time, story.text] : []));
+}
+// The Manager's count of the tank: the amount typed in, less every pulse since.
+function showTank(tank) {
+  $live('tank-bar').hidden = !tank;
+  if (!tank) {
+    $live('tank-left').textContent = '';
+    note('tank-note', 'Not set. Type how much water is in the tank and the agents will share it out as it runs down.');
+    return;
+  }
+  const share = x => Math.max(0, Math.min(100, 100 * x / tank.start_ml)) + '%', low = tank.left_ml <= tank.reserve_ml;
+  $live('tank-left').textContent = 'About ' + ml(tank.left_ml) + ' of ' + ml(tank.start_ml) + ' left · ' + ml(tank.promised_ml) + ' promised to pots';
+  $live('tank-fill').style.width = share(tank.left_ml);
+  $live('tank-reserve').style.left = share(tank.reserve_ml);
+  $live('tank-reserve').hidden = !tank.reserve_ml;
+  note('tank-note', (tank.left_ml <= 0 ? 'The tank should be empty. Refill it and set the new amount.' :
+    'Water price ×' + tank.price.toFixed(2) + '. ' + (tank.reserve_ml ? (low ? 'What is left is kept for critical pots.' :
+      'The last ' + ml(tank.reserve_ml) + ' is kept for critical pots.') : '')) +
+    ' Estimated from pump time. If the float reads low, the pumps stop whatever this says.');
+}
+async function setTank() {
+  const amount = numberFrom('tank-ml');
+  if (amount == null || amount < 1 || amount > 10000) { el('feedback').textContent = 'Enter the water in the tank, 1–10000 mL.'; return; }
+  try {
+    const r = await fetch('/api/pots/tank', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ml: amount})});
+    const data = await r.json();
+    if (!r.ok) throw Error(data.error);
+    $live('tank-ml').value = '';
+    el('feedback').textContent = 'Tank set to ' + ml(amount) + '.';
+    showTank(data.tank);
+  } catch (e) { el('feedback').textContent = 'Could not set the tank: ' + e.message; }
+  $live('tank-ml').blur();
+  $live('tank-set').blur();
+  assess();
+}
 function setupAgents() {
+  $live('tank-set').onclick = setTank;
+  $live('tank-ml').onkeydown = event => { if (event.key === 'Enter') setTank(); };
   $live('decider').onchange = async event => {
     const mode = event.target.value;
     try {

@@ -87,8 +87,9 @@ class PotAgentTests(unittest.TestCase):
     def test_each_agent_looks_up_its_crop_and_introduces_itself_once(self):
         view = self.run_round([50, 65, 75, 60], 0)[2]
         intro = [m['text'] for m in view['messages'] if m['kind'] == 'crop-profile']
-        self.assertEqual(intro, ['I’m a tomato pot. FAO-56 says stress below 60%.', 'I’m a lettuce pot. FAO-56 says stress below 70%.',
-                                 'I’m a pepper pot. FAO-56 says stress below 70%.', 'I’m a wheat pot. FAO-56 says stress below 45%.'])
+        self.assertEqual(intro, ['I look after the tomato pot.', 'I look after the lettuce pot.',
+                                 'I look after the pepper pot.', 'I look after the wheat pot.'])
+        self.assertEqual(view['pots'][0]['crop_belief'], 'I’m a tomato pot. FAO-56 says stress below 60%.')   # on the card
         self.assertEqual([p['trigger'] for p in view['pots']], [60, 70, 70, 45])
         view = self.run_round([50, 65, 75, 60], ROUND_SECONDS)[2]
         self.assertFalse(any(m['kind'] == 'crop-profile' for m in view['messages']))

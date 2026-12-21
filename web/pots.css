@@ -27,7 +27,16 @@ h2{font-size:18px}
 #feedback{color:var(--need)}
 input:not([type=file]),select{background:var(--sunk);border:1px solid var(--control);border-radius:6px;padding:7px 9px;max-width:100%}
 input[type=number]{width:110px}
-#budget{width:75px}
+#budget,#tank-ml{width:75px}
+#agent-story{margin:0;padding:8px 12px;border-left:3px solid var(--water-text);background:var(--sunk);border-radius:0 6px 6px 0}
+#agent-story small{color:var(--soft);margin-right:8px}
+#tank-panel{display:grid;gap:6px}
+#tank-panel[hidden]{display:none}
+#tank-bar{position:relative;height:9px;background:var(--control);border-radius:5px}
+#tank-bar span{display:block;height:100%;border-radius:5px;background:var(--water-text)}
+#tank-bar i{position:absolute;top:-3px;height:15px;width:2px;background:var(--need)}
+#tank-note{margin:0;font-size:13px}
+#tank-note:empty{display:none}
 #pots label{font-size:13px;color:var(--soft)}
 #pots input{display:block;margin-top:4px;color:var(--text)}
 button:disabled{opacity:.45;cursor:default}

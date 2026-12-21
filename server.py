@@ -24,7 +24,7 @@ run_store=RunStore(Path(__file__).with_name('agora_runs.sqlite3'))
 # Real-pot recording starts only when this file is run as the server (see __main__), so
 # test servers that import Handler never write to the project's pot log.
 pot_log=None
-pot_agents=PotAgents()   # the four zone agents and Manager for the real pots (advise mode at start)
+pot_agents=PotAgents()   # the four zone agents and Manager for the real pots (the agents decide at start)
 POT_LOG_PATH=Path(__file__).with_name('agora_pots.sqlite3')
 
 
@@ -86,11 +86,23 @@ def _pot_log_get(handler):
 
 def _pot_log_post(path, data):
     """POST addresses for the pot log. Returns (payload, status) or None if not a pot log path."""
-    if path not in ('/api/pots/event','/api/pots/setup','/api/pots/trial','/api/pots/mode'):
+    if path not in ('/api/pots/event','/api/pots/setup','/api/pots/trial','/api/pots/mode','/api/pots/tank'):
         return None
-    if path=='/api/pots/event' and data.get('kind')=='pulse-end' and isinstance(data.get('data'),dict):
+    if path=='/api/pots/event' and data.get('kind') in ('pulse-end','interrupted') and isinstance(data.get('data'),dict):
         # The agents count water only from finished pulses; resent events are counted once.
-        pot_agents.pulse_result(data.get('pot'),data['data'].get('estimated_ml'),data.get('event_id'))
+        # An interrupted pulse only takes its planned dose off the tank.
+        pot_agents.pulse_result(data.get('pot'),data['data'].get('estimated_ml'),data.get('event_id'),
+                                planned_ml=data['data'].get('planned_ml'))
+    if path=='/api/pots/tank':
+        tank=pot_agents.set_tank(data.get('ml'))
+        saved=False
+        if pot_log is not None:
+            try:
+                pot_log.record_event(dict(event_id=f'tank-{pot_log.next_trace()}',kind='tank',data={'ml':data['ml']}))
+                saved=True
+            except (sqlite3.Error,OSError):
+                pass
+        return {'tank':tank,'saved':saved},200
     if path=='/api/pots/mode':
         mode=pot_agents.set_mode(data.get('mode'))
         if pot_log is not None:
@@ -244,6 +256,10 @@ if __name__=='__main__':
         restored = pot_agents.restore(pot_log.recent_rounds())
         if restored:
             print(f'Pot agents resumed from {restored} logged rounds.', flush=True)
+        tank = pot_log.tank_state()
+        if tank:
+            pot_agents.restore_tank(tank['ml'], tank['used'], tank['event_ids'])
+            print(f"Tank resumed at about {max(0, tank['ml'] - tank['used']):.0f} of {tank['ml']:g} mL.", flush=True)
     with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as http:
         print(f'AGORA running at http://127.0.0.1:{http.server_port}', flush=True)
         http.serve_forever()

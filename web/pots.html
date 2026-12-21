@@ -46,6 +46,16 @@
       <strong id="priority" role="status">Checking pots…</strong>
       <label>Available this round <input id="budget" type="number" min="0" max="40" step="1" value="10"> mL</label>
     </div>
+    <p id="agent-story" role="status" hidden></p>
+    <div id="tank-panel" hidden>
+      <div class="ctl-row">
+        <label>Water in the tank now <input id="tank-ml" type="number" min="1" max="10000" step="1" placeholder="100"> mL</label>
+        <button class="btn" id="tank-set">Set tank</button>
+        <span id="tank-left" role="status"></span>
+      </div>
+      <div id="tank-bar" hidden><span id="tank-fill"></span><i id="tank-reserve"></i></div>
+      <p class="soft" id="tank-note"></p>
+    </div>
     <div class="ctl-row" id="pump-controls" hidden>
       <button class="btn" id="stop">Stop pump</button>
       <span id="permit" class="soft"></span>

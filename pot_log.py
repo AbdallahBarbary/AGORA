@@ -8,7 +8,8 @@ Tables
              changes, or READING_EVERY seconds have passed
   decisions  one row per pot when the advice for it changes, or whenever its reading is stored
   events     anything the page reports (pulse start and end, refused pulses, follow-up checks,
-             measured volumes, germination counts, faults); each event_id is stored once
+             measured volumes, germination counts, faults) and each tank amount typed in;
+             each event_id is stored once
   setups     copies of the browser's saved setup (tags, crops, calibration, flow, log)
   trials     named trial periods with the schedule used and the outcome, including failures
 """
@@ -27,7 +28,7 @@ READING_EVERY = 60       # seconds between stored readings of a steady pot
 READING_STEP = 3         # ADC counts that count as a change worth storing
 KEEP_TRACES = 300        # recent advice kept in memory so a pulse can be tied to its advice
 EVENT_KINDS = ('pulse-start', 'pulse-end', 'not-started', 'interrupted', 'follow-up', 'measured',
-               'germination', 'usb-lost', 'float-low', 'float-ok', 'sensor-check', 'note', 'mode')
+               'germination', 'usb-lost', 'float-low', 'float-ok', 'sensor-check', 'note', 'mode', 'tank')
 SCHEDULES = ('current-rule', 'fixed', 'independent', 'cooperative', 'other')
 OUTCOMES = ('completed', 'failed', 'stopped')
 TABLES = ('readings', 'decisions', 'events', 'trials', 'setups', 'agent_rounds')
@@ -216,6 +217,23 @@ class PotLog:
             rows = db.execute('SELECT round, unix_time, inputs_json FROM agent_rounds ORDER BY id DESC LIMIT ?',
                               (limit,)).fetchall()
         return [dict(round=r['round'], time=r['unix_time'], inputs=json.loads(r['inputs_json'])) for r in reversed(rows)]
+
+    def tank_state(self):
+        """The last tank amount typed in, the mL pumped since, and those pulses' event ids, or None.
+        An interrupted pulse has no known volume, so its planned dose counts, as it does live."""
+        with self._connect() as db:
+            tank = db.execute("SELECT id, data_json FROM events WHERE kind='tank' ORDER BY id DESC LIMIT 1").fetchone()
+            if tank is None:
+                return None
+            pulses = db.execute("SELECT event_id, data_json FROM events WHERE id>? AND kind IN ('pulse-end','interrupted') "
+                                'ORDER BY id', (tank['id'],)).fetchall()
+        used = 0.0
+        for pulse in pulses:
+            details = json.loads(pulse['data_json'])
+            ml = details.get('estimated_ml')
+            ml = details.get('planned_ml') if ml is None else ml
+            used += ml if type(ml) in (int, float) and ml > 0 else 0.0
+        return dict(ml=json.loads(tank['data_json'])['ml'], used=used, event_ids=[p['event_id'] for p in pulses])
 
     # ---------- setup copies ----------
     def save_setup(self, data, note=None):

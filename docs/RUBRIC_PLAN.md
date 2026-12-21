@@ -230,6 +230,15 @@ New `reservations.py`.
 
 **Done when:** no slot is ever overbooked in randomised tests, a forced dispute resolves as expected, and the reservation totals add up.
 
+### Step 4b: a shared tank and an instant reaction to hand watering (built 21 December 2026)
+
+1. **A real tank.** The starting amount is typed on the page. The Manager takes off every pulse, raises the price as the tank empties, never promises more than what is left and keeps the last fifth for critical pots (`CRITICAL_SHARE`). The float switch still has the final say.
+2. **Instant reaction.** Each agent watches its probe between rounds. A rise the pump can't explain is confirmed over a few readings. Then the agent gives its water back and the Manager shares it again in a new round. A round that starts early moves every booking along with it, so no pot loses its turn.
+3. **The 90% bug.** A pot that was already wet could still get 10 mL for three reasons: approved water was not taken back, old dry readings were averaged with the new wet one, and a reservation did not shrink when the need did. All three are fixed.
+4. **Shorter messages.** Agents send their condition, the amounts they would like and need, how soon, and how long they have waited. The Manager ranks on those instead of moisture and stress per litre.
+
+Tests: `test_tank_and_watering.py` and `hardware/test_tank.cjs`.
+
 ### Step 5: the pots page
 
 - Each pot shows its reading time and age, raw value and %, trend, target range, reserved slot, planned and delivered water, and the agent's reason.
