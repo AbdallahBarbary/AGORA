@@ -1,6 +1,6 @@
 """Local-only HTTP application. Run: python server.py"""
 import json
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer as _ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from threading import Lock
 from engine import Config, Farm
@@ -11,6 +11,12 @@ from pot_log import PotLog
 from pot_agents import PotAgents
 from crop_table import GROUPS, TABLE
 import sqlite3
+
+class ThreadingHTTPServer(_ThreadingHTTPServer):
+    # Python lets only 5 connections wait by default. A page loads more files than that at once,
+    # so on a busy computer some were refused and the page opened without its scripts.
+    request_queue_size = 128
+
 
 DEFAULT_POLICY = 'bdi'
 farm=Farm(policy=DEFAULT_POLICY); lock=Lock(); root=Path(__file__).parent/'web'
@@ -70,7 +76,7 @@ def _pot_log_get(handler):
             handler.send_header('Content-Type','text/csv; charset=utf-8')
             handler.send_header('Content-Disposition',f'attachment; filename="agora-pots-{table}.csv"')
             handler.send_header('Cache-Control','no-store')
-            handler.end_headers(); handler.wfile.write(payload); return True
+            handler.finish_with(payload); return True
     except ValueError as e:
         handler.respond({'error':str(e)},404); return True
     except (sqlite3.Error,OSError) as e:
@@ -147,13 +153,21 @@ def _send_pdf(handler, snapshot, filename):
     handler.send_header('Content-Type','application/pdf')
     handler.send_header('Content-Disposition',f'attachment; filename="{filename}"')
     handler.send_header('Cache-Control','no-store')
-    handler.end_headers(); handler.wfile.write(payload)
+    handler.finish_with(payload)
 
 class Handler(BaseHTTPRequestHandler):
     def respond(self, data, status=200):
         payload=json.dumps(data).encode(); self.send_response(status)
         self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store')
-        self.end_headers(); self.wfile.write(payload)
+        self.finish_with(payload)
+    def finish_with(self, payload):
+        # Say how long the answer is, so a browser never has to wait for the connection to close.
+        self.send_header('Content-Length',str(len(payload)))
+        # Headers and body leave in ONE write. As two writes, the body was a separate small
+        # packet that this computer's network layer sometimes dropped under load, so the page
+        # got its 200 status and then waited until the connection was reset.
+        self._headers_buffer.append(b'\r\n'); self._headers_buffer.append(payload)
+        self.flush_headers()
     def do_GET(self):
         if self.path=='/api/state':
             with lock: return self.respond(farm.state())
@@ -181,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in paths: return self.respond({'error':'Not found'},404)
         p=root/paths[self.path]; self.send_response(200)
         self.send_header('Content-Type',{'html':'text/html','js':'text/javascript','css':'text/css'}[p.suffix[1:]])
-        self.end_headers(); self.wfile.write(p.read_bytes())
+        self.finish_with(p.read_bytes())
     def do_POST(self):
         global farm
         port = self.server.server_port

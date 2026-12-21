@@ -430,9 +430,16 @@ async function assess() {
     return {crop,crop_group:settings.registry[assigned[i]]?.group,raw,dry:p.dry,wet:p.wet,capacity_ml:p.capacity_ml,last_water_s:Math.max(p.last_water_s || 0, settings.registry[assigned[i]]?.last || 0),history:history[i]};
   });
   try {
-    const r = await fetch('/api/pots',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({pots,now:stamp,budget_ml:budget(),budget_limit_ml:Math.max(0,Math.min(40,numeric('budget') ?? 0)),
-        source:preview?'sample':'live',session:liveSession})});
+    const body = JSON.stringify({pots,now:stamp,budget_ml:budget(),budget_limit_ml:Math.max(0,Math.min(40,numeric('budget') ?? 0)),
+        source:preview?'sample':'live',session:liveSession});
+    // A busy computer can lose the answer; give up on it after 8 s and ask once more.
+    let r;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        r = await fetch('/api/pots',{method:'POST',headers:{'Content-Type':'application/json'},body,signal:AbortSignal.timeout(8000)});
+        break;
+      } catch (e) { if (attempt >= 1 || seq !== generation) throw e; }
+    }
     if (!r.ok) throw Error();
     const result = await r.json();
     if (seq !== generation) return;
