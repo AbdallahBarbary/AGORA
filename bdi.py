@@ -160,6 +160,10 @@ class BDIZoneAgent(ZoneAgent):
                     cell = assessment['cell']
                     self.defer(assessment, previous.get(cell), cycle, peers, outlook)
         self.publish_recommendations(bus, cycle, mine, assessments, config)
+        self.publish_intentions(bus, cycle, assessments)
+        return assessments
+
+    def publish_intentions(self, bus, cycle, assessments):
         for assessment in assessments:
             intention = assessment['bdi']['intention']
             if intention['transition'] == 'retained':
@@ -167,7 +171,6 @@ class BDIZoneAgent(ZoneAgent):
             cell = assessment['cell']
             bus.send(cycle, self.name, MANAGER, 'intention', intention,
                      f"{cell}: {intention['goal']}. {intention['reason']}", topic=cell)
-        return assessments
 
     def defer(self, assessment, previous, cycle, peers, outlook):
         """Keep a noncritical plot waiting for one cycle while urgent demand uses the tank."""

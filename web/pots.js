@@ -3,6 +3,28 @@ if (location.pathname === '/pots') window.history.replaceState(null,'','/relay')
 const el = id => document.getElementById(id);
 const positions = ['North', 'East', 'West', 'South'];
 const crops = ['Tomato', 'Lettuce', 'Pepper', 'Wheat'];
+// The full FAO-56 list and the groups for unlisted plants come from the server (loadCrops).
+let cropNames = [...crops], cropGroups = {};
+const OTHER = 'Other…';
+function cropOptions(first, selected = '') {
+  const names = selected && !cropNames.includes(selected) ? [selected, ...cropNames] : cropNames;
+  return '<option value="">' + first + '</option>' + names.map(c => '<option>' + esc(c) + '</option>').join('');
+}
+function fillRegister() {
+  const keep = el('register').value;
+  el('register').innerHTML = cropOptions('Look up tag') + '<option>' + OTHER + '</option>';
+  el('register').value = keep;
+  el('other-group').innerHTML = '<option value="">Closest group…</option>' + Object.entries(cropGroups).map(([g, line]) =>
+    '<option value="' + esc(g) + '">' + esc(g) + ' (stress below ' + line + '%)</option>').join('');
+}
+async function loadCrops() {
+  try {
+    const r = await fetch('/api/pots/crops'), data = await r.json();
+    if (!r.ok) return;
+    cropNames = data.crops; cropGroups = data.groups;
+    fillRegister();
+  } catch { /* The four original crops stay available. */ }
+}
 const now = () => Math.floor(Date.now() / 1000);
 const pct = x => x == null ? '—' : Number(x.toFixed(1)) + '%';
 const ml = x => Number(x.toFixed(2)) + ' mL';
@@ -98,12 +120,14 @@ function record(i, text) {
   save();
 }
 function automatic() {
-  return !paused && Date.now()>=readyAfter && !document.activeElement?.matches('#tags input,#tags select,#pots input,#budget');
+  return !paused && Date.now()>=readyAfter && !document.activeElement?.matches('#tags input,#tags select,#pots input,#budget,#tank-ml');
 }
 function assign(i, uid) {
   const p = settings.pots[i];
   assigned[i] = uid;
-  if (p.tag !== uid) {
+  // A different pot at this station needs recalibrating (RELAY.md). Clearing the
+  // station or a failed scan (uid '') keeps the calibration for when the pot returns.
+  if (uid && p.tag !== uid) {
     p.tag = uid;
     p.dry = p.wet = p.capacity_ml = null;
     delete p.response;
@@ -114,7 +138,10 @@ function assign(i, uid) {
 function initReader() {
   el('tags').hidden = false;
   el('station').innerHTML = positions.map((name,i) => '<option value="'+i+'">'+(i+1)+' · '+name+'</option>').join('');
-  el('register').innerHTML = '<option value="">Look up tag</option>'+crops.map(c=>'<option>'+c+'</option>').join('');
+  fillRegister();
+  loadCrops();
+  const showOther = () => { el('other-crop').hidden = el('register').value !== OTHER; };
+  el('register').onchange = showOther;
   el('uid').oninput = () => { settle(); controls(); };
   el('station').onchange = () => { el('uid').value=''; el('uid').focus(); };
   function update(clear) {
@@ -122,7 +149,15 @@ function initReader() {
     if (job || pendingTag) return;
     const i = Number(el('station').value);
     const uid = el('uid').value.trim().toUpperCase();
-    const choice = el('register').value;
+    let choice = el('register').value, group = '';
+    if (choice === OTHER && !clear) {
+      choice = el('other-name').value.trim().slice(0, 40);
+      group = el('other-group').value;
+      if (!choice || !group) {
+        el('scan-result').textContent = 'Type the plant’s name and choose the closest group.';
+        return;
+      }
+    }
     const note = el('scan-result');
     const registry = preview ? practice : settings.registry;
     if (!clear && !/^[A-Z0-9]{1,32}$/.test(uid)) {
@@ -136,7 +171,7 @@ function initReader() {
         'Unknown tag. Select its crop and press Assign tag again.';
       return;
     }
-    if (!clear && !found) registry[uid] = {crop:choice,tests:[]};
+    if (!clear && !found) registry[uid] = group ? {crop:choice,group,tests:[]} : {crop:choice,tests:[]};
     if (!clear) {
       const old = assigned.indexOf(uid);
       if (old >= 0 && old !== i) {
@@ -147,6 +182,7 @@ function initReader() {
     const id = clear ? '' : uid;
     if (preview) {
       assigned[i] = id;
+      if (!clear) el('crop'+i).innerHTML = cropOptions('Confirm crop…', registry[id].crop);
       el('crop'+i).value = clear ? '' : registry[id].crop;
       positions.forEach((_,j) => { el('tag'+j).textContent = assigned[j]; });
     } else {
@@ -157,7 +193,8 @@ function initReader() {
     }
     note.textContent = (preview ? 'Practice only · ' : '') + positions[i] +
       (clear ? ' cleared.' : ' · '+ registry[id].crop+' · '+uid);
-    el('register').value = el('uid').value = '';
+    el('register').value = el('uid').value = el('other-name').value = '';
+    showOther();
     el('uid').blur();
     assess();
   }
@@ -165,11 +202,38 @@ function initReader() {
   el('scan').onsubmit = e => { e.preventDefault(); update(false); };
   el('remove').onclick = () => update(true);
 }
+// The Uno reported a reading after our command without starting the pump, so no water
+// ran (for example it had moved on to a newer reading, or its own pause had not ended).
+// Undo the bookkeeping and allow a retry, but lock after three refusals in a row.
+const MAX_REFUSALS = 3;
+function notStarted() {
+  const p = job;
+  job = null;
+  const pot = settings.pots[p.i], tag = settings.registry[assigned[p.i]];
+  if (p.undo.potLast === undefined) delete pot.last_water_s; else pot.last_water_s = p.undo.potLast;
+  if (tag) { if (p.undo.tagLast === undefined) delete tag.last; else tag.last = p.undo.tagLast; }
+  if (p.undo.response === undefined) delete pot.response; else pot.response = p.undo.response;
+  spent = Math.max(0, spent - p.amount);
+  roundStart = p.undo.roundStart;
+  refusals++;
+  settings.locked = refusals >= MAX_REFUSALS;
+  logEvent('not-started',p.i,{pulse_ms:p.ms,refusals,locked:settings.locked},p.trace);
+  write('STOP');
+  record(p.i,p.reason+' · Not started by the Uno · no water'+
+    (settings.locked ? ' · refused '+MAX_REFUSALS+' times in a row, check the Uno before retrying' : ''));
+  el('feedback').textContent = positions[p.i] + (settings.locked ?
+    ' · the Uno refused '+MAX_REFUSALS+' pulses in a row. Check the float, probe and USB before continuing.' :
+    ' · the Uno did not start this pulse, so no water ran. AGORA will try again.');
+  settle(); save(); controls();
+}
 function endPulse(ok) {
   const p = job;
   if (!p) return;
   job = null;
+  refusals = 0;
   settings.locked = !ok;
+  logEvent(ok ? 'pulse-end' : 'interrupted',p.i,{pulse_ms:p.ms,estimated_ml:ok ? p.amount : null,planned_ml:p.amount,
+    result:ok ? 'complete' : 'stopped by the Uno'},p.trace);
   record(p.i,p.reason+' · '+(ok ? 'Pump ran '+p.ms+' ms · estimated '+ml(p.amount) : 'Interrupted · volume unknown'));
   el('feedback').textContent = positions[p.i] + (ok ?
     ' · pulse complete. Estimated ' + ml(p.amount) + '. Check soil again after five minutes.' :
@@ -182,7 +246,7 @@ function drawCards() {
     <article class="card" id="pot${i}">
       <div class="card-head"><h2>${zone}<span>Pot ${i + 1} · A${i} / D${2 + i}</span></h2>
         <span id="tag${i}"></span><select aria-label="Confirm crop for pot ${i + 1}" id="crop${i}">
-          <option value="">Confirm crop…</option>${crops.map(c => '<option>' + c + '</option>').join('')}
+          ${cropOptions('Confirm crop…', preview ? crops[i] : settings.registry[assigned[i]]?.crop)}
         </select>
       </div>
       <div class="station-meta" id="station-meta${i}" role="group" aria-label="Station assignment, calibration, sensor and dose status"></div>
@@ -195,6 +259,8 @@ function drawCards() {
       </div>
       <p id="reason${i}"></p><p class="observation" id="seen${i}"></p>
       <p class="observation" id="response${i}"></p>
+      <p class="observation agent-advice" id="agent${i}"></p>
+      <div class="live-card" id="live${i}"></div>
       ${preview ? '<div class="ctl-row">' + field('sample'+i,'Sample moisture %',1) + '</div>' :
         `<details class="disclosure"><summary>Calibrate pot · <span id="raw${i}">Waiting</span></summary>
           <div class="ctl-row">${Object.entries(calibration).map(([k,v]) => field(k+i,v)).join('')}</div>
@@ -205,7 +271,8 @@ function drawCards() {
           <div class="ctl-row">${field('ph'+i,'pH')}${field('ec'+i,'EC (mS/cm)')}
             <button class="btn" id="add${i}">Record</button></div>
           <p id="tests${i}"></p><p id="trend${i}"></p>
-        </details>`}
+        </details>
+        <details class="disclosure"><summary>Check this value</summary><div id="check${i}"></div></details>`}
     </article>`).join('');
   positions.forEach((_, i) => {
     const pot = settings.pots[i];
@@ -236,6 +303,7 @@ function drawCards() {
           new Date(t.time).toLocaleDateString() + ' · pH ' + t.ph + ' · EC ' + t.ec + ' mS/cm').reverse().join(' / ') || 'No soil tests recorded.';
       };
       log();
+      setupCheck(i);
       el('add'+i).onclick = () => {
         const ph = numeric('ph'+i), ec = numeric('ec'+i);
         if (ph == null || ec == null || ph < 0 || ph > 14 || ec < 0) {
@@ -273,6 +341,21 @@ function soilTrend(tests) {
     ' mS/cm. Experimental estimate only. Repeat the test before acting.';
 }
 
+// Judge the rise against what the dose should cause. A dose too small to measure is
+// recorded as inconclusive instead of locking the pumps. Older records without an
+// expected rise keep the original 2-point rule.
+const MEASURABLE_RISE = 2;
+function followUp(check) {
+  const change = check.after - check.before, expected = check.expected;
+  if (!Number.isFinite(expected)) return change >= MEASURABLE_RISE ? 'rose' : 'weak';
+  if (expected < MEASURABLE_RISE) return change >= expected / 2 ? 'rose' : 'small';
+  return change >= Math.max(1, expected / 2) ? 'rose' : 'weak';
+}
+const FOLLOW_UP = {
+  rose: [' · moisture rose', 'Moisture rose at this probe.'],
+  weak: [' · inspect before retrying', 'No clear rise. Check the tube and sensor before repeating.'],
+  small: [' · dose too small to measure, no lock', 'The dose was too small to measure reliably at this probe.'],
+};
 function showResponse(i, row) {
   const p = settings.pots[i], check = p.response;
   if (!check || check.crop !== row.crop) return '';
@@ -280,19 +363,22 @@ function showResponse(i, row) {
   if (age < 300) return 'Waiting for water to soak in. Check again in ' + Math.ceil((300-age)/60) + ' min.';
   if (check.after == null && age <= 900 && row.level != null) {
     check.after = row.level;
-    if (check.after - check.before < 2) settings.locked = true;
-    record(i,'Follow-up '+pct(check.before)+' → '+pct(check.after)+(settings.locked ? ' · inspect before retrying' : ' · moisture rose'));
+    const verdict = followUp(check);
+    if (verdict === 'weak') settings.locked = true;
+    logEvent('follow-up',i,{before:check.before,after:check.after,expected:check.expected ?? null,verdict,
+      seconds_after:age},check.trace ?? null);
+    record(i,'Follow-up '+pct(check.before)+' → '+pct(check.after)+
+      (Number.isFinite(check.expected) ? ' (expected +'+check.expected.toFixed(1)+')' : '')+FOLLOW_UP[verdict][0]);
     save();
   }
   if (check.after == null && !check.missed) {
     check.missed = true;
     settings.locked = true;
+    logEvent('follow-up',i,{before:check.before,after:null,expected:check.expected ?? null,verdict:'missing'},check.trace ?? null);
     record(i,'Missing follow-up · inspect before retrying');
   }
   if (check.after == null) return 'No valid follow-up reading in the 5–15 minute window.';
-  const change = check.after - check.before;
-  return 'Last pulse · ' + pct(check.before) + ' → ' + pct(check.after) + ' · ' +
-    (change >= 2 ? 'Moisture rose at this probe.' : 'No clear rise. Check the tube and sensor before repeating.');
+  return 'Last pulse · ' + pct(check.before) + ' → ' + pct(check.after) + ' · ' + FOLLOW_UP[followUp(check)][1];
 }
 function showDecision(result) {
   result.pots.forEach((p,i) => {
@@ -309,6 +395,9 @@ function showDecision(result) {
       ? ' · At stress in about ' + Math.round(p.hours_to_stress * 60) + ' min' : '');
     el('pot'+i).dataset.first = String(i === result.next);
   });
+  // Display only. A problem here must never stop the advice, and so the watering.
+  try { showAgents(result.agents); } catch (e) { console.error('Agent display failed', e); }
+  try { showLive(result); } catch (e) { console.error('Card details failed', e); }
   const i = result.next;
   el('priority').textContent = i === null ? 'No dose authorized' :
     'First · ' + positions[i] + ' / ' + result.pots[i].crop + ' · ' + ml(result.pots[i].allocated_ml);
@@ -363,17 +452,26 @@ async function assess() {
       history[i].push([stamp,raw]);
       history[i] = history[i].slice(-241);
     }
-    return {crop,raw,dry:p.dry,wet:p.wet,capacity_ml:p.capacity_ml,last_water_s:Math.max(p.last_water_s || 0, settings.registry[assigned[i]]?.last || 0),history:history[i]};
+    return {crop,crop_group:settings.registry[assigned[i]]?.group,raw,dry:p.dry,wet:p.wet,capacity_ml:p.capacity_ml,last_water_s:Math.max(p.last_water_s || 0, settings.registry[assigned[i]]?.last || 0),history:history[i]};
   });
   try {
-    const r = await fetch('/api/pots',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({pots,now:stamp,budget_ml:budget()})});
+    const body = JSON.stringify({pots,now:stamp,budget_ml:budget(),budget_limit_ml:Math.max(0,Math.min(40,numeric('budget') ?? 0)),
+        source:preview?'sample':'live',session:liveSession});
+    // A busy computer can lose the answer; give up on it after 8 s and ask once more.
+    let r;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        r = await fetch('/api/pots',{method:'POST',headers:{'Content-Type':'application/json'},body,signal:AbortSignal.timeout(8000)});
+        break;
+      } catch (e) { if (attempt >= 1 || seq !== generation) throw e; }
+    }
     if (!r.ok) throw Error();
     const result = await r.json();
     if (seq !== generation) return;
     showDecision(result);
+    showRecording(result.recording);
     advice = {result,pots,time:Date.now()};
-    if (!preview && plan()) startPulse();
+    pulseOnNextFrame = !preview && !!plan();   // sent from receive() when the next reading arrives
     controls();
   } catch {
     if (seq === generation) el('priority').textContent = 'Manager unavailable. Check the local server.';
@@ -382,22 +480,37 @@ async function assess() {
 
 // The browser may authorize one pulse only. The board independently checks
 // the float switch, cooldown, sequence and maximum time.
-function plan() {
-  if (!serial || !frame || Date.now()-frame.time > 900 || job || frame.running || settings.locked || document.hidden) return null;
+// The Uno accepts a pulse only while the reading it names is still its latest
+// (a new one every 250 ms), so a pulse is sent straight after a fresh reading.
+const FRESH_FRAME_MS = 60;
+// The page and the Uno time the 5-minute wait separately. Wait 10 s longer here so
+// the Uno's own wait has ended (whole-second timestamps, a slightly slow clock).
+const REPEAT_WAIT_MS = 310000;
+let holdNote = '', pulseOnNextFrame = false, refusals = 0;
+function plan(fresh = false) {
+  holdNote = '';
+  if (!serial || !frame || Date.now()-frame.time > (fresh ? FRESH_FRAME_MS : 900) || job || frame.running || settings.locked || document.hidden) return null;
   const i = advice?.result.next;
   if (i == null || !frame.wet || Date.now()-advice.time > 2500) return null;
   const p = advice.pots[i], rate = settings.pots[i].rate;
   if (Math.abs(frame.raw[i]-p.raw) > 3 || frame.raw[i] < Math.min(p.dry,p.wet) ||
       frame.raw[i] > Math.max(p.dry,p.wet) || frame.raw[i] <= 0 || frame.raw[i] >= 1023 ||
       el('crop'+i).value !== p.crop || !Number.isFinite(rate) || rate < 0.2 || rate > 60) return null;
+  const last = 1000*Math.max(settings.pots[i].last_water_s || 0, settings.registry[assigned[i]]?.last || 0);
+  if (Date.now()-last < REPEAT_WAIT_MS) {
+    holdNote = positions[i]+' · waiting a few more seconds for the Uno’s 5-minute pause.';
+    return null;
+  }
   const dose = Math.min(advice.result.pots[i].allocated_ml, budget(), 10);
   const ms = Math.min(2000, Math.floor(1000*dose/rate));
+  if (ms < 200 && dose > 0) holdNote = positions[i]+' · '+ml(dose)+' is less than this pump’s shortest pulse ('+
+    ml(rate*.2)+'). Pump stays off.';
   if (el('uid').value || !assigned[i] || ms < 200 || !automatic()) return null;
   return {i,ms,amount:ms*rate/1000};
 }
 function controls() {
   if (preview) return;
-  document.querySelectorAll('#setup input, #pots input, #pots select, #budget').forEach(input => {
+  document.querySelectorAll('#setup input, #pots input, #pots select, #budget, #tank-ml, #tank-set').forEach(input => {
     input.disabled = !!job;
   });
   positions.forEach((_,i) => el('crop'+i).disabled = true);
@@ -408,7 +521,7 @@ function controls() {
   el('permit').textContent = job ? 'Checking pulse…' :
     settings.locked ? 'Check the last pulse before continuing.' :
     paused ? 'Paused' : !frame?.wet ? 'Low water or disconnected float. Pumps off.' :
-      !automatic() ? 'Waiting for setup to finish.' : 'Automatic · monitoring calibrated stations';
+      !automatic() ? 'Waiting for setup to finish.' : holdNote || 'Automatic · monitoring calibrated stations';
 }
 function write(command) {
   const link = serial;
@@ -417,6 +530,7 @@ function write(command) {
 function stop(message) {
   if (serial && frame) write('STOP');
   if (job) {
+    logEvent('interrupted',job.i,{pulse_ms:job.ms,estimated_ml:null,planned_ml:job.amount,result:message},job.trace);
     record(job.i,message+' Volume unknown. Inspect the line.');
     job = null;
     el('feedback').textContent = message + ' Withdrawal unverified. Inspect the line before retrying.';
@@ -424,15 +538,21 @@ function stop(message) {
   controls();
 }
 function startPulse() {
-  const p = plan();
+  const p = plan(true);
   if (!p) return;
   const row = advice.result.pots[p.i];
   const adviceReason = pct(row.level)+' vs '+pct(row.trigger)+' stress line · '+row.status+' · requested '+ml(row.requested_ml)+' · allocated '+ml(row.allocated_ml);
+  // Kept so a pulse the Uno never starts can be undone without a lock.
+  const undo = {potLast:settings.pots[p.i].last_water_s, tagLast:settings.registry[assigned[p.i]].last,
+                response:settings.pots[p.i].response, roundStart};
   settings.locked = true;
   settings.pots[p.i].last_water_s = now();
   settings.registry[assigned[p.i]].last = now();
   settle();
-  settings.pots[p.i].response = {crop:advice.pots[p.i].crop,before:advice.result.pots[p.i].level};
+  // Expected rise in moisture points from the estimated volume and this pot's calibrated span.
+  const trace = advice.result.trace ?? null;
+  settings.pots[p.i].response = {crop:advice.pots[p.i].crop,before:advice.result.pots[p.i].level,
+                                 expected:100*p.amount/advice.pots[p.i].capacity_ml,trace};
   if (!save()) { controls(); return; }
   history[p.i] = [];
   job = {...p, start:Date.now(),
@@ -443,6 +563,11 @@ function startPulse() {
   spent += p.amount;
   job.token = frame.id;
   job.reason = adviceReason;
+  job.undo = undo;
+  job.started = false;
+  job.trace = trace;
+  logEvent('pulse-start',p.i,{crop:job.crop,pulse_ms:p.ms,estimated_ml:p.amount,flow_ml_s:settings.pots[p.i].rate,
+    frame:frame.id,level:row.level,requested_ml:row.requested_ml,allocated_ml:row.allocated_ml,reason:row.status},trace);
   el('feedback').textContent = 'Requested a pulse at '+positions[p.i]+'. Watch the outlet.';
   write('PULSE ' + frame.id + ' ' + (p.i+1) + ' ' + p.ms);
   controls();
@@ -478,6 +603,7 @@ function receive(line) {
   const f = parseFrame(line);
   if (!f || (frame && f.id <= frame.id && !(frame.id > 65520 && f.id < 16))) return;
   const first = !frame;
+  if (frame && frame.wet !== f.wet) logEvent(f.wet ? 'float-ok' : 'float-low',null,{frame:f.id});
   frame = f;
   el('mode').textContent = 'Live frame verified';
   el('mode').classList.add('live');
@@ -487,14 +613,19 @@ function receive(line) {
   updateStationMeta();
   if (!f.wet) settle();
   if (job) {
-    if (!f.wet || Date.now()-job.start > job.ms+900 || (f.running && f.running !== job.i+1)) stop('Pulse interrupted.');
+    if (f.running === job.i+1) job.started = true;
+    // A pump that started is either still running in this reading or already sent END.
+    if (!job.started && !f.running && f.id !== job.token) notStarted();
+    else if (!f.wet || Date.now()-job.start > job.ms+900 || (f.running && f.running !== job.i+1)) stop('Pulse interrupted.');
     else if (f.running) write('KEEP');
   } else if (first) assess();
+  else if (pulseOnNextFrame) { pulseOnNextFrame = false; startPulse(); }
   controls();
 }
 async function disconnect(link) {
   if (!link || link !== serial) return;
   stop('USB connection lost.');
+  logEvent('usb-lost',null,{});
   serial = null;
   frame = advice = null;
   finishTag('Disconnected. Reconnect and read the tag to check its contents.');
@@ -578,6 +709,8 @@ renderLog();
 document.addEventListener('input',settle);
 document.addEventListener('focusout',settle);
 initReader();
+setupRecording();
+setupAgents();
 el('budget').oninput = assess;
 drawCards();
 el('tank').textContent = 'Sample readings · no pump commands';

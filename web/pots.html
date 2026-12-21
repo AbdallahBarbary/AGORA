@@ -43,6 +43,10 @@
       <label>Station <select id="station"></select></label>
       <label>Tag ID <input id="uid" maxlength="32" autocomplete="off" required></label>
       <label>New tag only <select id="register"></select></label>
+      <span class="ctl-row" id="other-crop" hidden>
+        <label>Plant name <input id="other-name" maxlength="40" autocomplete="off"></label>
+        <label>Closest group <select id="other-group"></select></label>
+      </span>
       <button class="btn" type="submit">Assign tag</button>
       <button class="btn" type="button" id="remove">Clear station</button>
     </form>
@@ -60,15 +64,71 @@
       <strong id="priority" role="status">Checking pots…</strong>
       <label>Available this round <input id="budget" type="number" min="0" max="40" step="1" value="10"> mL</label>
     </div>
+    <p id="agent-story" role="status" hidden></p>
+    <div id="tank-panel" hidden>
+      <div class="ctl-row">
+        <label>Water in the tank now <input id="tank-ml" type="number" min="1" max="10000" step="1" placeholder="100"> mL</label>
+        <button class="btn" id="tank-set">Set tank</button>
+        <span id="tank-left" role="status"></span>
+      </div>
+      <div id="tank-bar" hidden><span id="tank-fill"></span></div>
+      <p class="soft" id="tank-note"></p>
+    </div>
     <div class="ctl-row" id="pump-controls" hidden>
       <button class="btn" id="stop">Stop pump</button>
       <span id="permit" class="soft"></span>
     </div>
+    <div class="ctl-row" id="agent-controls" hidden>
+      <label>Water decided by <select id="decider"><option value="control">Agents</option><option value="advise">Simple rule (testing only)</option></select></label>
+      <span class="soft" id="agent-round"></span>
+    </div>
+    <details class="disclosure" id="agent-messages" hidden><summary>Agent messages this round</summary><ol id="agent-feed"></ol></details>
     <p id="feedback" role="status"></p>
     <button class="btn" id="review" hidden>I inspected the pump and tube</button>
     <details class="disclosure" id="setup"><summary>Relay setup</summary><p>Use AgoraRelay with an active-LOW board only. The float checks for low water. Calibrate each probe and measure pump flow with a cup. One supervised pulse runs for 0.2–2 seconds. Wait five minutes before repeating. Volumes are estimates.</p>
     </details>
   </section>
+
+  <details class="card disclosure" id="recording"><summary>Recording and backup · <span id="rec-status" role="status">Not recording</span></summary>
+    <p class="soft" id="rec-summary"></p><p class="soft" id="rec-outbox"></p>
+    <h2>Trial</h2>
+    <p class="soft" id="trial-state">Open this panel to check the current trial.</p>
+    <div class="ctl-row">
+      <label>Name <input id="trial-name" maxlength="80" autocomplete="off"></label>
+      <label>Schedule <select id="trial-schedule"><option value="current-rule">Current rule</option><option value="fixed">Fixed</option><option value="independent">Independent</option><option value="cooperative">Cooperative</option><option value="other">Other</option></select></label>
+      <button class="btn" id="trial-start">Start trial</button>
+      <label>Outcome <select id="trial-outcome"><option value="completed">Completed</option><option value="failed">Failed</option><option value="stopped">Stopped early</option></select></label>
+      <button class="btn" id="trial-end">End trial</button>
+    </div>
+    <label>Notes <input id="trial-notes" maxlength="1000" autocomplete="off"></label>
+    <h2>Measured water</h2>
+    <p class="soft">After a pulse, weigh the pot or catch the water in a measuring cup. The volume is linked to that pot's last recorded pulse.</p>
+    <div class="ctl-row">
+      <label>Pot <select id="measure-pot"></select></label>
+      <label>Measured (mL) <input id="measure-ml" type="number" min="0" max="100" step="0.1"></label>
+      <label>Method <select id="measure-method"><option value="cup">Measuring cup</option><option value="scale">Weighing</option></select></label>
+      <button class="btn" id="measure-save">Record volume</button>
+    </div>
+    <p class="soft" id="measure-result" role="status"></p>
+    <h2>Germination</h2>
+    <div class="ctl-row">
+      <label>Pot <select id="germ-pot"></select></label>
+      <label>Seed type <input id="germ-seed" maxlength="40" autocomplete="off"></label>
+      <label>Seeds sown <input id="germ-sown" type="number" min="1" step="1"></label>
+      <label>Sprouted <input id="germ-up" type="number" min="0" step="1"></label>
+      <button class="btn" id="germ-save">Record count</button>
+    </div>
+    <p class="soft" id="germ-result" role="status"></p>
+    <h2>Setup backup</h2>
+    <p class="soft">Tags, crops, calibration, pump flow and the watering log live only in this browser. Save a copy to the project after any change. Restore only after clearing the browser or moving to another one.</p>
+    <div class="ctl-row">
+      <label>Note <input id="backup-note" maxlength="200" autocomplete="off"></label>
+      <button class="btn" id="backup-save">Save setup to project</button>
+      <button class="btn" id="backup-restore">Restore setup…</button>
+    </div>
+    <p class="soft" id="backup-result" role="status"></p>
+    <p class="soft">Download: <a href="/api/pots/export/readings.csv">readings</a> · <a href="/api/pots/export/decisions.csv">decisions</a> · <a href="/api/pots/export/events.csv">events</a> · <a href="/api/pots/export/trials.csv">trials</a></p>
+  </details>
 
   <div id="pots"></div>
   <details class="card disclosure" id="camera"><summary>Optional leaf colour check</summary>
@@ -81,6 +141,7 @@
   </div>
 </main>
 <script src="/pot-vision.js"></script>
+<script src="/pots-live.js"></script>
 <script src="/pots.js"></script>
 <script>
   const relayTopbar = document.querySelector('.relay-topbar');

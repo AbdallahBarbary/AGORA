@@ -18,7 +18,7 @@ Run checks with `python -m unittest -v` from this directory. Re-derive the FITTE
 
 ## Simple four-pot relay build
 
-Use [RFID pots](http://127.0.0.1:8765/relay) with [AgoraRelay](hardware/AgoraRelay/AgoraRelay.ino) and the [assembly guide](hardware/RELAY.md). Use only an active-LOW relay board. Disconnect motor power before uploading any sketch.
+Use [RFID pots](http://127.0.0.1:8765/relay) with [AgoraRelay](hardware/AgoraRelay/AgoraRelay.ino) and the [assembly guide](hardware/RELAY.md). Use only an active-LOW relay board. Disconnect motor power before uploading any sketch. On that page, type how much water is in the tank to see the agents share it as it runs down, and pour water into a dry pot to see them pass its reserved water on. The guide explains both.
 
 ## Crop-specific zone agents
 

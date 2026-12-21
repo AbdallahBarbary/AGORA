@@ -21,10 +21,21 @@ h2{font-size:18px}
 #priority{margin-right:auto;color:var(--water-text)}
 #stop{color:var(--crit);border-color:var(--crit)}
 #feedback:empty,.observation:empty{display:none}
+.agent-advice{border-left:2px solid var(--water-text);padding-left:8px}
+#agent-feed{margin:8px 0 0;padding-left:18px;font-size:12px;color:var(--soft);max-height:260px;overflow:auto}
+#agent-feed li{margin:3px 0}
 #feedback{color:var(--need)}
 input:not([type=file]),select{background:var(--sunk);border:1px solid var(--control);border-radius:6px;padding:7px 9px;max-width:100%}
 input[type=number]{width:110px}
-#budget{width:75px}
+#budget,#tank-ml{width:75px}
+#agent-story{margin:0;padding:8px 12px;border-left:3px solid var(--water-text);background:var(--sunk);border-radius:0 6px 6px 0}
+#agent-story small{color:var(--soft);margin-right:8px}
+#tank-panel{display:grid;gap:6px}
+#tank-panel[hidden]{display:none}
+#tank-bar{height:9px;background:var(--control);border-radius:5px}
+#tank-bar span{display:block;height:100%;border-radius:5px;background:var(--water-text)}
+#tank-note{margin:0;font-size:13px}
+#tank-note:empty{display:none}
 #pots label{font-size:13px;color:var(--soft)}
 #pots input{display:block;margin-top:4px;color:var(--text)}
 button:disabled{opacity:.45;cursor:default}
@@ -33,6 +44,12 @@ details p{margin:10px 0}
 #vision{display:grid;gap:10px}
 #vision video,#vision canvas{max-width:100%}
 summary{font-size:14px}
+#rec-status[data-state=ok]{color:var(--ok)}
+#rec-status[data-state=warn]{color:var(--need)}
+#recording h2{font-size:15px;margin:14px 0 6px}
+#recording label{font-size:13px;color:var(--soft)}
+#recording input{display:block;margin-top:4px;color:var(--text)}
+#trial-notes,#backup-note{width:min(420px,100%)}
 @media(max-width:740px){#pots{grid-template-columns:100%}.wrap{padding-left:12px;padding-right:12px}.topbar-in{gap:8px}.card{padding:14px}.metrics strong{font-size:15px}.ctl-row{gap:7px}#mode{font-size:12px}}
 
 /* Physical four-station workflow */
@@ -101,3 +118,12 @@ summary{font-size:14px}
   .relay-body .page{width:100%;max-width:none;margin:0;padding:20px 16px 36px}
 }
 @media(prefers-reduced-motion:reduce){.relay-body .relay-views,.relay-body .relay-topbar,.relay-body .relay-brand,.relay-body .relay-nav-link{transition:none!important}}
+.live-card{font-size:13px;color:var(--soft);display:grid;gap:3px}
+.live-card:empty{display:none}
+.live-card p{margin:0}
+.sensor-warning{color:var(--crit);font-weight:500;border-left:3px solid var(--crit);padding-left:8px}
+.pot-trend{width:100%;height:64px;background:var(--sunk);border-radius:6px;margin-top:4px}
+.pot-trend polyline{stroke:var(--water-text);stroke-width:1.6;vector-effect:non-scaling-stroke}
+.pot-trend .stress-line{stroke:var(--need);stroke-dasharray:4 3;vector-effect:non-scaling-stroke}
+.pot-trend .target-band{fill:var(--ok);opacity:.18}
+.small{font-size:12px}

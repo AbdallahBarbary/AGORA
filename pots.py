@@ -1,4 +1,10 @@
-"""One advisory decision for four real pots, ordered North, East, West, South.
+"""Outside safety guard for four real pots, ordered North, East, West, South, plus a testing rule.
+
+The zone agents (pot_agents.py) read their own probes and decide the watering. safety_problem() is
+an independent guard around them: it can block a dose (invalid or out-of-range reading, missing or
+too narrow calibration, the 5-minute soak after a dose) and never gives one. assess_pots() is a
+simple threshold rule (water when a pot is below or about to cross its stress line). It decides
+only in the testing mode; otherwise the page uses it just to show readings.
 
 The caller supplies a fresh ADC reading per pot at 'now' (Unix seconds).
 Percentages describe the locally measured water span. They only approximate
@@ -8,15 +14,16 @@ The simulator's weather, plot areas and assumed deliveries never enter here.
 from math import floor
 
 from agents import ManagerAgent
-from crop_profiles import PROFILES
+from crop_table import look_up
 
 
-CROPS = {profile.name: profile for profile in PROFILES.values()}
 MAX_DOSE_ML = 10
 SOAK_SECONDS = 300
+SOAK_MESSAGE = 'Wait 5 minutes after watering'
 MIN_SPAN_ADC = 50
 MAX_HISTORY = 512
 HOUR = 3600
+WET_MARGIN = 10   # percentage points of the calibrated span accepted past the wet reference
 
 
 def _number(value, low, high):
@@ -29,9 +36,16 @@ def _adc(value):
 
 
 def _level(raw, dry, wet):
-    if not _adc(raw) or raw in (0, 1023) or not min(dry, wet) <= raw <= max(dry, wet):
+    if not _adc(raw) or raw in (0, 1023):
         raise ValueError('Check probe and calibration range')
-    return 100 * (raw - dry) / (wet - dry)
+    level = 100 * (raw - dry) / (wet - dry) + 0.0   # + 0.0 turns -0.0 into 0.0
+    # Soil just after watering can read a little wetter than the drained reference.
+    # Treat a small overshoot as fully wet. The dry side stays strict.
+    if 100 < level <= 100 + WET_MARGIN:
+        return 100.0
+    if not 0 <= level <= 100:
+        raise ValueError('Check probe and calibration range')
+    return level
 
 
 def _drying_rate(history, now, current, dry, wet, last_water):
@@ -78,32 +92,54 @@ def _ml(value):
     return floor(value * 100 + 1e-9) / 100
 
 
+def _calibrated(pot):
+    """Moisture level and water span from a pot's raw reading, or ValueError."""
+    dry, wet, capacity = pot.get('dry'), pot.get('wet'), pot.get('capacity_ml')
+    if not _adc(dry) or not _adc(wet) or abs(wet - dry) < MIN_SPAN_ADC:
+        raise ValueError('Calibrate dry and wet references')
+    if not _number(capacity, 1, 10000):
+        raise ValueError('Check usable water capacity')
+    return _level(pot.get('raw'), dry, wet), capacity
+
+
+def _soaking(pot, now):
+    last_water = pot.get('last_water_s')
+    if last_water is None:
+        return False
+    if not _number(last_water, 0, now):
+        raise ValueError('Check last watering time')
+    return now - last_water < SOAK_SECONDS
+
+
+def safety_problem(pot, now):
+    """Why this pot must not be watered now, or '' if nothing blocks it. It only ever blocks."""
+    if not isinstance(pot, dict):
+        return 'Check pot settings'
+    try:
+        _calibrated(pot)
+        return SOAK_MESSAGE if _soaking(pot, now) else ''
+    except ValueError as error:
+        return str(error)
+
+
 def _proposal(index, pot, now, row):
     if not isinstance(pot, dict):
         raise ValueError('Check pot settings')
     crop = pot.get('crop')
     if crop == '':
         raise ValueError('No crop selected')
-    if not isinstance(crop, str) or crop not in CROPS:
+    known = look_up(crop, pot.get('crop_group'))
+    if known is None:
         raise ValueError('Select a supported crop')
-    trigger = round(100 * (1 - CROPS[crop].depletion), 6)
+    trigger = known.stress_line
     row.update(crop=crop, trigger=trigger)
-    dry, wet, capacity = pot.get('dry'), pot.get('wet'), pot.get('capacity_ml')
-    if not _adc(dry) or not _adc(wet) or abs(wet - dry) < MIN_SPAN_ADC:
-        raise ValueError('Calibrate dry and wet references')
-    if not _number(capacity, 1, 10000):
-        raise ValueError('Check usable water capacity')
-    level = _level(pot.get('raw'), dry, wet)
+    level, capacity = _calibrated(pot)
     row['level'] = level
-    last_water = pot.get('last_water_s')
-    if last_water is not None:
-        if not _number(last_water, 0, now):
-            raise ValueError('Check last watering time')
-        if now - last_water < SOAK_SECONDS:
-            row['status'] = 'Wait 5 minutes after watering'
-            return None
+    if _soaking(pot, now):
+        row['status'] = SOAK_MESSAGE
+        return None
 
-    rate = _drying_rate(pot.get('history', []), now, level, dry, wet, last_water)
+    rate = _drying_rate(pot.get('history', []), now, level, pot['dry'], pot['wet'], pot.get('last_water_s'))
     predicted = level if rate is None else max(0.0, level - rate)
     deadline = 0.0 if level <= trigger else (level - trigger) / rate if rate else None
     row.update(forecast=predicted if rate else None, hours_to_stress=deadline)
