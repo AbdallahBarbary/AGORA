@@ -186,6 +186,34 @@ Decided 21 December 2026, on top of "the agents decide by default".
 
 **Done when:** the agents produce the same numbers as now, each agent's beliefs include its own raw reading and conversion, and in agent mode `pots.py` allocates no water, only blocks.
 
+### Step 3d: fit each pot's drying trend to real time (planned, not built)
+
+The pot agents' forecaster (`TrendForecaster` in `forecast.py`) fits the trend by reading number, so it assumes every reading is exactly one 5-minute round after the last. That isn't always true:
+- After a gap of up to 15 minutes, the history is kept but the gap counts as one round, so the drying rate and one-hour forecast are slightly off for a few rounds. Longer gaps already start the history again.
+- Rounds started early, by a crop change or a pot's first valid reading, make the spacing uneven too.
+
+**Change:** store the time of each reading with it, and fit moisture against elapsed time, as the simple rule's `_drying_rate` in `pots.py` already does. Keep the correction for water known to have been added.
+
+**Protect the simulation:** `TrendForecaster` is shared with it, so use a separate forecaster for the pots, or an optional times argument. The simulation results and `test_unchanged.py` must not change.
+
+**Done when:** evenly spaced readings give the same forecast as now, and a test with a 12-minute gap recovers the true drying rate.
+
+### Step 3e: the agents run themselves (approved 21 December 2026)
+
+Today `PotAgents` runs the round and does some of the agents' work. It should only connect the agents to the outside: deliver readings and pulse results, log, and pass decisions to the page.
+
+1. **Each zone agent keeps its own clock.** It decides when its next look is due, instead of being called every 5 minutes.
+2. **The agents drive the exchange with messages.** Each agent reacts to the messages it receives (evidence, outlook, offers, decisions) instead of being called in a fixed order. The Manager opens a round when requests arrive and closes it when every expected reply is in, or after a timeout, so a silent agent can't stall it.
+3. **Each zone agent counts its own waiting** below its stress line without water, and reports it with its request.
+4. **The Manager chooses which pot to pump first.**
+5. **Any other decision left in the runner moves too:** honouring reservations, long-wait urgency, and holding back recovering pots.
+
+**What stays outside, because it decides nothing:** receiving readings from the page, reporting finished pulses, logging, and the safety guard (`pots.py` and the Uno's limits).
+
+**Testing:** the clock is passed in and messages are delivered in a fixed order, so results repeat exactly.
+
+**Done when:** the runner contains no decisions, a silent agent can't stall a round, and the existing agent and reservation tests still pass.
+
 ### Step 4: time slots and reservations on the pots
 
 New `reservations.py`.
