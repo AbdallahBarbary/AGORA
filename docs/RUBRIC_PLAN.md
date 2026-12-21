@@ -188,7 +188,7 @@ Decided 21 December 2026, on top of "the agents decide by default".
 
 **Done when:** the agents produce the same numbers as now, each agent's beliefs include its own raw reading and conversion, and in agent mode `pots.py` allocates no water, only blocks.
 
-### Step 3d: fit each pot's drying trend to real time (planned, not built)
+### Step 3d: fit each pot's drying trend to real time (built 21 December 2026)
 
 The pot agents' forecaster (`TrendForecaster` in `forecast.py`) fits the trend by reading number, so it assumes every reading is exactly one 5-minute round after the last. That isn't always true:
 - After a gap of up to 15 minutes, the history is kept but the gap counts as one round, so the drying rate and one-hour forecast are slightly off for a few rounds. Longer gaps already start the history again.

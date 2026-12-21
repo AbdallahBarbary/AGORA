@@ -27,7 +27,6 @@ from agents import AgentConfig, ManagerAgent, MANAGER
 from bdi import BDIZoneAgent
 from crop_table import look_up
 from engine import Config
-from forecast import TrendForecaster
 from messaging import MessageBus
 from pots import MAX_DOSE_ML, MIN_SPAN_ADC, SOAK_SECONDS, WET_MARGIN, safety_problem
 from reservations import HORIZON, MAX_RETRIES, ReservationBook, rank
@@ -73,6 +72,37 @@ def pot_config(agent, capacity_ml, budget_ml):
                      capacity_ml=capacity_ml, round_budget_ml=budget_ml)
 
 
+class TimedTrendForecaster:
+    """Straight-line drying trend against real elapsed time, measured in rounds.
+
+    Like forecast.TrendForecaster (known irrigation is removed first, and evenly spaced readings give
+    the same answer), but a late or early reading counts for the time that really passed. The slope
+    needs min_trend readings that also cover the time they would if evenly spaced; otherwise a few
+    seconds of probe noise could look like fast drying, so the average is used."""
+
+    def __init__(self, min_trend, window):
+        self.min_trend = min_trend
+        self.times = deque(maxlen=window)
+
+    def predict(self, readings, irrigation, horizon):
+        added = [0.0]
+        for water in irrigation:
+            added.append(added[-1] + water)
+        dry = [r - a for r, a in zip(readings, added)]
+        times = list(self.times)[-len(dry):]
+        if len(times) != len(dry):
+            raise ValueError('Every reading needs its time')
+        elapsed = [(t - times[0]) / ROUND_SECONDS for t in times]
+        n = len(dry)
+        mean_x, mean_y = sum(elapsed) / n, sum(dry) / n
+        slope = 0.0
+        if n >= self.min_trend and elapsed[-1] >= self.min_trend - 1:
+            slope = (sum((x - mean_x) * (y - mean_y) for x, y in zip(elapsed, dry))
+                     / sum((x - mean_x) ** 2 for x in elapsed))
+        now = mean_y + slope * (elapsed[-1] - mean_x) + added[-1]
+        return max(0.0, min(100.0, now + slope * horizon))
+
+
 def _ml(value):
     return floor(max(0.0, value) * 100 + 1e-9) / 100
 
@@ -81,7 +111,8 @@ class PotZoneAgent(BDIZoneAgent):
     """A BDI zone agent for one pot. No air sensor, so forecasts use soil readings only."""
 
     def __init__(self, name, crop, group=None):
-        super().__init__(name, POT_AGENT_CONFIG, TrendForecaster(POT_AGENT_CONFIG.min_trend_readings), crop_name=crop)
+        super().__init__(name, POT_AGENT_CONFIG, TimedTrendForecaster(POT_AGENT_CONFIG.min_trend_readings,
+                         POT_AGENT_CONFIG.forecast_window), crop_name=crop)
         self.unit = 'mL'
         # The agent looks up what it is growing and sets its own goals from it.
         self.knowledge = look_up(crop, group)
@@ -140,6 +171,10 @@ class PotZoneAgent(BDIZoneAgent):
             if self.valid_streak >= RESUME_AFTER:
                 self.lost = False
         return self.knowledge is not None and self.level is not None
+
+    def remember_time(self, when):
+        """The time of the reading about to be added to memory."""
+        self.forecaster.times.append(when)
 
     def sees_first_reading(self, pot):
         return not self.seen_valid and self.knowledge is not None and isinstance(pot, dict) and self.convert(pot)[0] is not None
@@ -313,6 +348,7 @@ class PotAgents:
             if agent is not None and agent.seen_valid:
                 self.pot_rounds += 1
             if valid:
+                agent.remember_time(now)
                 config = pot_config(agent, agent.capacity_ml, budget)
                 cell = f'{ZONES[i]} pot'
                 agent.pending[cell] = self.delivered[i] / config.litres_per_point
@@ -458,6 +494,7 @@ class PotAgents:
                         continue
                     agent = self.agents[i]
                     history = agent.memory.setdefault(f'{ZONES[i]} pot', [])
+                    agent.remember_time(stored['time'])
                     history.append((item['level'], item['delivered_ml'] / (item['capacity_ml'] / 100)))
                     del history[:-agent.ac.forecast_window]
                     self.last_level[i] = item['level']

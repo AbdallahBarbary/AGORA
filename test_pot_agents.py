@@ -8,7 +8,8 @@ from copy import deepcopy
 from pathlib import Path
 
 import server
-from pot_agents import GAP_RESET, ROUND_SECONDS, PotAgents, PotZoneAgent
+from forecast import TrendForecaster
+from pot_agents import GAP_RESET, ROUND_SECONDS, PotAgents, PotZoneAgent, TimedTrendForecaster
 from pot_log import PotLog
 from pots import assess_pots, safety_problem
 
@@ -146,6 +147,37 @@ class PotAgentTests(unittest.TestCase):
         request['pots'][0]['last_water_s'] = T0 - 10
         result = self.agents.advise(request, assess_pots(request), now=T0 + 20)[0]
         self.assertEqual((result['pots'][0]['allocated_ml'], result['next']), (0, None))
+
+    def timed(self, minutes, levels, water=None, horizon=12):
+        forecaster = TimedTrendForecaster(3, 12)
+        forecaster.times.extend(T0 + 60 * m for m in minutes)
+        return forecaster.predict(levels, water or [0] * (len(levels) - 1), horizon)
+
+    def test_even_readings_forecast_exactly_as_before(self):
+        levels, water = [60, 59.2, 63.1, 62.4, 61.9], [0, 5, 0, 0]
+        for n in range(1, 6):
+            for horizon in (0, 1, 12):
+                self.assertAlmostEqual(self.timed(range(0, 5 * n, 5), levels[:n], water[:n - 1], horizon),
+                                       TrendForecaster(3).predict(levels[:n], water[:n - 1], horizon))
+
+    def test_a_12_minute_gap_recovers_the_true_drying_rate(self):
+        minutes = [0, 5, 17, 22]                       # one 12-minute gap; true drying is 0.2 points a minute
+        levels = [70 - .2 * m for m in minutes]
+        now, later = self.timed(minutes, levels, horizon=0), self.timed(minutes, levels)
+        self.assertAlmostEqual(now, levels[-1])
+        self.assertAlmostEqual((now - later) / 60, .2)
+        by_count = TrendForecaster(3)
+        old = (by_count.predict(levels, [0] * 3, 0) - by_count.predict(levels, [0] * 3, 12)) / 60
+        self.assertGreater(abs(old - .2), .05)         # counting readings got this wrong
+
+    def test_readings_seconds_apart_are_not_a_trend(self):
+        self.assertAlmostEqual(self.timed([0, .2, .4], [60, 59, 58]), 59)
+
+    def test_running_agents_use_the_real_time_between_rounds(self):
+        for minute in (0, 5, 17, 22):
+            view = self.run_round([80 - .2 * minute, 90, 90, 90], 60 * minute)[2]
+        north = view['pots'][0]
+        self.assertAlmostEqual((north['level'] - north['forecast']) / 60, .2, places=2)
 
     def test_no_budget_means_no_water(self):
         view = self.run_round([50, 65, 75, 60], 0, budget=0)[2]
