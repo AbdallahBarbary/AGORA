@@ -83,6 +83,11 @@
       <span class="soft" id="agent-round"></span>
     </div>
     <details class="disclosure" id="agent-messages" hidden><summary>Agent messages this round</summary><ol id="agent-feed"></ol></details>
+    <div class="ctl-row" id="manual-controls">
+      <button type="button" class="btn" id="test1" disabled>Test Pump 1 · 1 second</button>
+      <span class="soft" id="test-hint">Connect the Uno and pause automatic watering to test.</span>
+    </div>
+    <label id="test-confirm" hidden><input type="checkbox" id="test-ready"> Wiring secured, fuse and diode fitted, pump submerged and tube aimed into a cup.</label>
     <p id="feedback" role="status"></p>
     <button class="btn" id="review" hidden>I inspected the pump and tube</button>
     <details class="disclosure" id="setup"><summary>Relay setup</summary><p>Use AgoraRelay with an active-LOW board only. The float checks for low water. Calibrate each probe and measure pump flow with a cup. One supervised pulse runs for 0.2–2 seconds. Wait five minutes before repeating. Volumes are estimates.</p>

@@ -24,6 +24,10 @@ Open Calibrate pot. Record the ADC number for a dry sample of the same mix and a
 
 ## 5 Test one pump before connecting the rest
 
+For Pump 1 (North, D2), connect the Uno over USB with pump power unplugged. In Water manager click **Pause / stop**. Verify the wiring, fuse, flyback diode and cutoff, submerge the pump and secure its hose over a measuring cup. Once the float reads **Water above float** and the setup is ready, enable pump power, check the confirmation box and click **Test Pump 1 · 1 second**. Check the cup for flow and verify it stops. The dashboard confirms only the relay pulse. Use the physical cutoff if flow continues.
+
+The manual test needs no soil reading or tag. The Uno stops on low water or loss of dashboard keepalives. Pump 1 has a five-minute cooldown. Automatic watering stays paused after the test.
+
 Have the lab verify the normally open contacts and the cutoff. With the hose in a measuring cup, have the lab time a primed pump at 5 V. Divide collected mL by running seconds. Enter that rate for its station. Repeat for each pump. Use slower pumps if the smallest pulse delivers too much.
 
 ## 6 Automatic dosing
@@ -73,3 +77,16 @@ USB reader to laptop, USB Uno to laptop. Four 5 V capacitive probes to A0–A3 w
 A single keyboard scanner requires manual selection and rescanning. Keep tags on the same plants. Live registration and cooldown records are local to the browser. Preview scans are temporary. A float only indicates whether water is available. Dose estimates use measured 0.2–60 mL/s flow and a timed relay pulse. Check for siphoning after stopping. Firmware blocks repeat pulses for five minutes on that line. The dashboard waits an extra 10 seconds and also checks the tag cooldown. Clearing a station or a failed scan keeps its calibration; a different tag at the station still needs recalibrating. A follow-up probe reading checks for change at 5–15 minutes. Keep the tab open. The optional soil chemistry log and leaf photo comparison are indicators only.
 
 Run node hardware/test_relay.cjs, node hardware/test_pump_fixes.cjs, node hardware/test_recording.cjs, node hardware/test_agents.cjs, node hardware/test_page.cjs, node hardware/test_crops.cjs and node hardware/test_tank.cjs with Playwright Core and Chromium for simulated tests. Real hardware requires bench checks.
+
+## Four-pot agent demo
+
+Keep the pump adapter unplugged and pause automatic watering. Assign the four tags first, then enter these example values under **Calibrate pot**. Leave every flow field blank. The agents can discuss a 10 mL round while automatic pulses remain blocked.
+
+| Station | Crop | Dry ADC | Drained ADC | Span (mL) |
+| --- | --- | ---: | ---: | ---: |
+| North | Artichoke | 450 | 311 | 200 |
+| East | Apple | 390 | 332 | 200 |
+| West | Banana | 450 | 338 | 200 |
+| South | Barley | 450 | 301 | 200 |
+
+The dry references and spans are illustrative. The drained fields use wet sample readings. Measure all references, retained water and pump flow before autonomous use. Dashboard backups and RFID assignments stay local.

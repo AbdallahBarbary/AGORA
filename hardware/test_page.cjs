@@ -66,7 +66,7 @@ async function test() {
     await page.goto(base + '/relay');
     assert.equal(await page.locator('#live0').innerText(), '');   // sample mode: no live details
     await page.click('#connect');
-    await page.waitForFunction(() => document.querySelector('#mode').textContent === 'USB live');
+    await page.waitForFunction(() => document.querySelector('#mode').classList.contains('live'));
     await page.click('#stop');                                   // pause while setting up
     await scan(0, '000777', 'Tomato');
     await page.locator('#pot0 summary').first().click();

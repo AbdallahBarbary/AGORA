@@ -232,6 +232,13 @@ function endPulse(ok) {
   job = null;
   refusals = 0;
   settings.locked = !ok;
+  if (p.manual) {
+    const message = ok ? 'Pump 1 test pulse complete. Check the cup for water and confirm flow stopped.' :
+      'Pump 1 test interrupted. Inspect the pump and float.';
+    record(0,message);
+    el('feedback').textContent = message+' Automatic watering remains paused.';
+    save(); controls(); assess(); return;
+  }
   logEvent(ok ? 'pulse-end' : 'interrupted',p.i,{pulse_ms:p.ms,estimated_ml:ok ? p.amount : null,planned_ml:p.amount,
     result:ok ? 'complete' : 'stopped by the Uno'},p.trace);
   record(p.i,p.reason+' · '+(ok ? 'Pump ran '+p.ms+' ms · estimated '+ml(p.amount) : 'Interrupted · volume unknown'));
@@ -508,7 +515,39 @@ function plan(fresh = false) {
   if (el('uid').value || !assigned[i] || ms < 200 || !automatic()) return null;
   return {i,ms,amount:ms*rate/1000};
 }
+function testBlock() {
+  if (!serial || !frame) return 'Connect the Uno to test.';
+  if (job) return job.manual ? 'Testing Pump 1…' : 'Wait for watering to finish.';
+  if (frame.running || pendingTag) return 'Wait for the current operation to finish.';
+  if (!frame.wet) return 'Low water or float disconnected. Test blocked.';
+  if (settings.locked) return 'Inspect the previous pulse before testing.';
+  if (!paused) return 'Click Pause / stop before testing.';
+  if (document.hidden || Date.now()-frame.time > 900) return 'Waiting for live readings.';
+  if (serial.cooldown == null) return 'Update the Uno sketch for manual tests.';
+  const seconds = Math.max(serial.cooldown, (settings.pots[0].last_water_s || 0)+300-now());
+  if (seconds > 0) return 'Pump 1 cooldown · '+seconds+' s remaining';
+  return '';
+}
+function testControls() {
+  const block = testBlock();
+  if (block) el('test-ready').checked = false;
+  el('test-confirm').hidden = !!block;
+  el('test1').disabled = !!block || !el('test-ready').checked;
+  el('test-hint').textContent = block || 'North · D2 · No soil reading required. Five-minute cooldown.';
+  el('stop').textContent = job?.manual ? 'Stop test' : paused ? 'Resume automatic watering' : 'Pause / stop';
+}
+el('test-ready').onchange = testControls;
+el('test1').onclick = () => {
+  if (testBlock() || !el('test-ready').checked) return;
+  // Send once on the next fresh frame, avoiding a stale frame ID near a boundary.
+  job = {manual:true, i:0, ms:1000, start:Date.now(), token:null};
+  generation++;
+  advice = null;
+  el('feedback').textContent = 'Waiting for the next live reading…';
+  controls();
+};
 function controls() {
+  testControls();
   if (preview) return;
   document.querySelectorAll('#setup input, #pots input, #pots select, #budget, #tank-ml, #tank-set').forEach(input => {
     input.disabled = !!job;
@@ -573,10 +612,11 @@ function startPulse() {
   controls();
 };
 el('stop').onclick = () => {
+  if (job?.manual) { stop('Pump 1 test stopped.'); return; }
   paused = !paused;
   el('stop').textContent = paused ? 'Resume automatic watering' : 'Pause / stop';
   settle();
-  if (!paused) { assess(); return; }
+  if (!paused) { controls(); assess(); return; }
   stop('Stopped.');
 };
 el('review').onclick = () => {
@@ -594,6 +634,8 @@ function parseFrame(line) {
   return {id,raw,wet,running,time:Date.now()};
 }
 function receive(line) {
+  const testStatus = /^TEST1 (\d{1,3})$/.exec(line.trim());
+  if (testStatus && serial) { serial.cooldown = Number(testStatus[1]); return; }
   if (line.startsWith('TAG ')) return tagReply(line);
   if (job && line.startsWith('END ')) {
     const [_,token,pin,result] = line.trim().split(' ');
@@ -613,11 +655,28 @@ function receive(line) {
   updateStationMeta();
   if (!f.wet) settle();
   if (job) {
-    if (f.running === job.i+1) job.started = true;
-    // A pump that started is either still running in this reading or already sent END.
-    if (!job.started && !f.running && f.id !== job.token) notStarted();
-    else if (!f.wet || Date.now()-job.start > job.ms+900 || (f.running && f.running !== job.i+1)) stop('Pulse interrupted.');
-    else if (f.running) write('KEEP');
+    if (job.manual && job.token === null) {
+      if (!paused || !f.wet || f.running || document.hidden || serial.cooldown !== 0 ||
+          Date.now()-job.start > 800 || settings.locked) {
+        job = null;
+        el('feedback').textContent = 'Test cancelled before start. Check the float and connection.';
+      } else {
+        settings.locked = true;
+        settings.pots[0].last_water_s = now();
+        if (save()) {
+          job.token = f.id;
+          job.start = Date.now();
+          el('feedback').textContent = 'Pump 1 test requested. Watch the outlet.';
+          write('TEST1 '+f.id);
+        } else job = null;
+      }
+    } else {
+      if (f.running === job.i+1) job.started = true;
+      // Only automatic doses have a reservation and an undo record.
+      if (!job.manual && !job.started && !f.running && f.id !== job.token) notStarted();
+      else if (!f.wet || Date.now()-job.start > job.ms+900 || (f.running && f.running !== job.i+1)) stop('Pulse interrupted.');
+      else if (f.running) write('KEEP');
+    }
   } else if (first) assess();
   else if (pulseOnNextFrame) { pulseOnNextFrame = false; startPulse(); }
   controls();

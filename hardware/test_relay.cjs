@@ -31,11 +31,20 @@ async function test() {
             send = line => c.enqueue(new TextEncoder().encode(line+'\r\n'));
             // Reconnecting can deliver one frame from before the Uno resets.
             send('RELAY 123 575 560 500 500 1 0');
-            timer = setInterval(() => send('RELAY '+(++seq)+' 575 560 500 500 '+window.water+' '+active),250);
+            timer = setInterval(() => {
+              send('TEST1 0');
+              send('RELAY '+(++seq)+' '+(window.soil ?? 575)+' 560 500 500 '+window.water+' '+active);
+            },250);
           },cancel(){clearInterval(timer);}});
           this.writable = new WritableStream({write(bytes){
             const s = new TextDecoder().decode(bytes).trim();
             window.sent.push(s);
+            if (s.startsWith('TEST1 ')) {
+              if (s !== 'TEST1 '+seq || !window.water || active) throw Error('Unsafe manual command');
+              const token = seq;
+              active = 1;
+              setTimeout(()=>{active=0;send('END '+token+' 1 OK');},1000);
+            }
             if (s==='TAGUID') send(window.testTag ? 'TAG UID '+window.testTag : 'TAG MISSING');
             if (s.startsWith('PULSE ')) {
               const [,id,pin,ms] = s.split(' ');
@@ -68,7 +77,7 @@ async function test() {
     await scan(0,'000123','Lettuce');
     assert.equal(await page.inputValue('#crop0'),'Lettuce');
     await page.click('#connect');
-    await page.waitForFunction(()=>document.querySelector('#mode').textContent==='USB live');
+    await page.waitForFunction(()=>document.querySelector('#mode').classList.contains('live'));
     await scan(1,'000123');
     assert.equal(await page.inputValue('#crop1'),'');
     await scan(0,'000123','Lettuce');
@@ -115,9 +124,31 @@ async function test() {
     assert.equal(await page.evaluate(()=>window.sent.some(s=>s.startsWith('TAGWRITE'))),false);
     assert.equal(await page.evaluate(()=>paused),true);
     assert.equal(await page.evaluate(()=>window.sent.filter(s=>s.startsWith('PULSE')).length),1);
+    await page.evaluate(()=>{window.water=0; window.soil=1023;});
+    await page.waitForFunction(()=>document.querySelector('#test-hint').textContent.includes('Low water'));
+    assert.equal(await page.isDisabled('#test1'),true);
+    await page.evaluate(()=>window.water=1);
+    await page.waitForSelector('#test-ready',{state:'visible'});
+    assert.equal(await page.isDisabled('#test1'),true);
+    await page.check('#test-ready');
+    await page.click('#test1');
+    await page.waitForFunction(()=>document.querySelector('#feedback').textContent.includes('test pulse complete'));
+    assert.equal(await page.evaluate(()=>window.sent.filter(s=>s.startsWith('TEST1 ')).length),1);
+    assert.equal(await page.evaluate(()=>paused),true);
+    assert.equal(await page.isDisabled('#test1'),true);
+    // END can arrive before the next idle telemetry frame.
+    await page.waitForFunction(()=>document.querySelector('#test-hint').textContent.includes('cooldown'));
+    assert.equal(await page.isDisabled('#test1'),true);
+    await page.evaluate(()=>settings.pots[0].last_water_s=0);
+    await page.check('#test-ready');
+    await page.click('#test1');
+    await page.waitForFunction(()=>window.sent.filter(s=>s.startsWith('TEST1 ')).length===2);
+    await page.evaluate(()=>window.water=0);
+    await page.waitForFunction(()=>window.sent.at(-1)==='STOP');
+    assert.equal(await page.evaluate(()=>paused && !job && settings.locked),true);
     await page.click('#connect');
     assert.deepEqual(errors,[]);
-    console.log('RFID, startup, float, pulse and unknown tag passed.');
+    console.log('RFID, startup, float, pulse, unknown tag and manual pump test passed.');
   } finally {
     server.kill();
     await browser?.close();

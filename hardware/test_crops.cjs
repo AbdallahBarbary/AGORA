@@ -37,7 +37,7 @@ async function test() {
     });
     await page.goto('http://127.0.0.1:' + String(port).trim() + '/relay');
     await page.click('#connect');
-    await page.waitForFunction(() => document.querySelector('#mode').textContent === 'USB live');
+    await page.waitForFunction(() => document.querySelector('#mode').classList.contains('live'));
     await page.click('#stop');
     await page.waitForFunction(() => document.querySelectorAll('#register option').length > 80);
 

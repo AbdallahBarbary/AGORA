@@ -59,7 +59,7 @@ async function test() {
     await page.goto(base + '/relay');
     assert.equal(await page.isVisible('#agent-controls'), false);   // sample readings: no agents
     await page.click('#connect');
-    await page.waitForFunction(() => document.querySelector('#mode').textContent === 'USB live');
+    await page.waitForFunction(() => document.querySelector('#mode').classList.contains('live'));
     // Pause first so nothing waters while the pot is set up.
     await page.click('#stop');
     await scan(0, '000321', 'Tomato');

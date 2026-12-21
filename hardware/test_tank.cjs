@@ -69,7 +69,7 @@ async function test() {
     await page.goto(base + '/relay');
     assert.equal(await page.isVisible('#tank-panel'), false);   // sample readings: no tank
     await page.click('#connect');
-    await page.waitForFunction(() => document.querySelector('#mode').textContent === 'USB live');
+    await page.waitForFunction(() => document.querySelector('#mode').classList.contains('live'));
     await page.click('#stop');                                 // pause while setting up
     await setUp(0, 'NORTH1', 'Tomato');
     await setUp(1, 'EAST1', 'Lettuce');

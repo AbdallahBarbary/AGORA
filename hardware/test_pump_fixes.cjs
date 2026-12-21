@@ -71,7 +71,7 @@ async function test() {
       ['rose', 'small', 'rose', 'weak', 'rose', 'weak']);
 
     await page.click('#connect');
-    await page.waitForFunction(() => document.querySelector('#mode').textContent === 'USB live');
+    await page.waitForFunction(() => document.querySelector('#mode').classList.contains('live'));
     await scan(1, '000123', 'Lettuce');
     await page.locator('#pot1 summary').first().click();
     for (const [name, value] of Object.entries({dry: 900, wet: 400, capacity_ml: 200, rate: 10}))

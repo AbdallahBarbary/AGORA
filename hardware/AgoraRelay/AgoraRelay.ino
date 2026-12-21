@@ -10,7 +10,7 @@ const byte floatPin = 8;
 unsigned long started[4], lastFrame, lastKeep;
 unsigned int frame, pulseMs, token;
 byte running;
-bool dosed[4], used, permitted;
+bool dosed[4], used, permitted, manual;
 int raw[4];
 
 bool wet() { return digitalRead(floatPin)==LOW; }
@@ -35,9 +35,15 @@ void finish(bool complete) {
   if (!running) return;
   byte channel = running;
   running = 0;
+  manual = false;
   Serial.print(F("END ")); Serial.print(token);
   Serial.print(' '); Serial.print(channel);
   Serial.println(complete ? F(" OK") : F(" STOP"));
+}
+
+unsigned long cooldown(byte i) {
+  unsigned long elapsed = millis()-started[i];
+  return dosed[i] && elapsed < 300000UL ? 300000UL-elapsed : 0;
 }
 
 void report() {
@@ -50,6 +56,7 @@ void report() {
     raw[i] = sum/8;
   }
   permitted = wet() && !running;
+  Serial.print(F("TEST1 ")); Serial.println((cooldown(0)+999)/1000);
   Serial.print(F("RELAY ")); Serial.print(frame);
   for (int n : raw) { Serial.print(' '); Serial.print(n); }
   Serial.print(' '); Serial.print(wet() ? 1 : 0);
@@ -88,24 +95,28 @@ void command(char *line) {
   if (!strcmp(line,"TAGUID")) { scanUid(); return; }
   if (!strcmp(line,"STOP")) { finish(false); return; }
   if (!strcmp(line,"KEEP")) { if (running) lastKeep=millis(); return; }
-  // Parse strictly so overflow or a truncated command cannot become a dose.
-  if (strncmp(line, "PULSE ", 6) || !frame || running || used) return;
-  unsigned long fields[3] = {};
+  // TEST1 accepts only a frame ID. Channel and duration are fixed by the Uno.
+  bool test = !strncmp(line,"TEST1 ",6);
+  if ((!test && strncmp(line,"PULSE ",6)) || !frame || running || used) return;
+  unsigned long fields[3] = {0,1,1000};
+  byte count = test ? 1 : 3;
   char *p = line + 6;
-  for (byte i = 0; i < 3; i++) {
+  for (byte i = 0; i < count; i++) {
+    fields[i] = 0;
     if (*p < '0' || *p > '9') return;
     do {
       fields[i] = fields[i] * 10 + *p++ - '0';
       if (fields[i] > 65535UL) return;
     } while (*p >= '0' && *p <= '9');
-    if (*p != (i < 2 ? ' ' : '\0')) return;
+    if (*p != (i+1 < count ? ' ' : '\0')) return;
     p++;
   }
   if (fields[0] != frame || fields[1] < 1 || fields[1] > 4 || fields[2] < 200 || fields[2] > 2000) return;
   used = true;
   byte i = fields[1] - 1;
-  if (!permitted || !wet() || !valid(raw[i]) || !valid(analogRead(A0+i)) ||
-      (dosed[i] && millis()-started[i]<300000UL)) return;
+  if (!permitted || !wet() || cooldown(i)) return;
+  if (!test && (!valid(raw[i]) || !valid(analogRead(A0+i)))) return;
+  manual=test;
   permitted=false;
   token=frame;
   pulseMs=fields[2];
@@ -121,7 +132,7 @@ void loop() {
   if (!wet()) permitted=false;
   if (running) {
     byte i=running-1;
-    if (!wet() || now-lastKeep>=750 || !valid(analogRead(A0+i))) finish(false);
+    if (!wet() || now-lastKeep>=750 || (!manual && !valid(analogRead(A0+i)))) finish(false);
     else if (now-started[i]>=pulseMs) finish(true);
   }
   if (now-lastFrame>=250) { lastFrame=now; report(); }
