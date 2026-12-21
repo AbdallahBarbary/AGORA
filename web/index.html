@@ -13,15 +13,16 @@
 
 <header class="topbar">
   <div class="wrap topbar-in">
-    <div class="brand">
+    <button type="button" id="sidebar-toggle" class="brand sidebar-toggle" aria-expanded="false" aria-controls="main-navigation" aria-label="Open navigation" title="Open navigation">
       <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20"><path d="M10 2.5c-3 4-4.6 6.4-4.6 8.6a4.6 4.6 0 009.2 0c0-2.2-1.6-4.6-4.6-8.6z" fill="var(--water)"/></svg>
       <span class="brand-name">AGORA</span>
-    </div>
-    <nav class="views" aria-label="Views">
-      <button id="view-farm" aria-current="page">Farm</button>
-      <button id="view-details">Details</button>
-      <button id="view-runs">Run history</button>
-      <a class="btn" href="/relay">RFID pots</a>
+      <span class="global-provenance">Simulation</span>
+    </button>
+    <nav id="main-navigation" class="views" aria-label="Views">
+      <button id="view-farm" aria-current="page" aria-label="Overview / Command Center" title="Overview"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11.5L12 4l9 7.5M5.5 10v9h5v-5h3v5h5v-9"/></svg><span class="nav-label">Overview</span></button>
+      <button id="view-details" aria-label="Intelligence" title="Intelligence"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M8.5 14.5c.7 1.1 1.8 1.6 3.5 1.6s2.8-.5 3.5-1.6M9 9.5h.01M15 9.5h.01M12 4v3"/></svg><span class="nav-label">Intelligence</span></button>
+      <button id="view-runs" aria-label="Run archive" title="Run archive"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5.5h16M6 5.5v14h12v-14M9 9h6M9 12h6M9 15h4"/></svg><span class="nav-label">Archive</span></button>
+      <a class="btn hardware-link" href="/relay" aria-label="Hardware lab, separate physical hardware workflow" title="Hardware lab · separate physical workflow"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2.5v2M15 2.5v2M9 19v2.5M15 19v2.5M2.5 9H5M2.5 15H5M19 9h2.5M19 15h2.5M9 10h6v4H9z"/></svg><span class="nav-label">Hardware lab</span></a>
     </nav>
   </div>
 </header>
@@ -53,10 +54,18 @@
   <main id="farm-view">
     <section class="farm-intro" aria-labelledby="farm-title">
       <div>
-        <h1 id="farm-title">One tank. Four farm zones.</h1>
-        <p>See how four software agents monitor the soil, share what they learn, and decide where a limited supply of water should go.</p>
+        <p class="eyebrow"><span class="mode-dot" aria-hidden="true"></span> SIMULATION · LOCAL MODEL</p>
+        <h1 id="farm-title">Irrigation in balance.</h1>
+        <p>64 simulated plots. Four crop zones. One shared tank. Follow the soil, agent requests, and Manager decisions as each farm cycle unfolds.</p>
+        <div id="farm-status" class="farm-status" role="status"><span class="status-mark" aria-hidden="true">i</span><span>Awaiting first agent assessment</span></div>
       </div>
       <button id="demo-start" class="btn primary">Start guided walkthrough</button>
+    </section>
+    <section class="overview-strip" aria-label="Simulated farm at a glance">
+      <article class="overview-metric"><span class="metric-icon" aria-hidden="true">◉</span><div><span class="label">Mean moisture <span class="source-tag">SIM</span></span><strong id="overview-moisture">—</strong><small id="overview-moisture-note">Whole farm</small></div></article>
+      <article class="overview-metric"><span class="metric-icon urgent-icon" aria-hidden="true">!</span><div><span class="label">Critical plots <span class="source-tag">SIM</span></span><strong id="overview-critical">—</strong><small id="overview-critical-note">Below crop critical lines</small></div></article>
+      <article class="overview-metric"><span class="metric-icon water-icon" aria-hidden="true">◒</span><div><span class="label">Tank reserve <span class="source-tag">SIM</span></span><strong id="overview-tank">—</strong><small id="overview-tank-note">Shared farm supply</small></div></article>
+      <article class="overview-metric"><span class="metric-icon decision-icon" aria-hidden="true">↗</span><div><span class="label">Delivered this cycle <span class="source-tag">SIM</span></span><strong id="overview-delivered">—</strong><small id="overview-cycle">No cycle completed</small></div></article>
     </section>
     <section class="card controls" aria-label="Simulation controls">
       <div class="ctl-row">
@@ -98,19 +107,23 @@
       <div id="active-events" aria-label="Active events"></div>
     </section>
 
-    <section class="card" aria-labelledby="decision-board-title">
-      <div class="card-head"><h2 id="decision-board-title">Manager decision board</h2><span class="small soft" id="decision-board-cycle">Waiting to start</span></div>
-      <p class="soft small">Compare crop needs, provisional offers, and final allocations. Try “Negotiate limited water” for a counteroffer and a voluntary deferral in one cycle.</p>
-      <div id="decision-board"></div>
-      <details class="disclosure" id="negotiation-panel"><summary>Water negotiation</summary><div id="negotiation"></div></details>
-    </section>
-
     <div class="row">
       <section class="card field-card" aria-labelledby="field-title">
         <div class="card-head">
-          <h2 id="field-title">The field</h2>
-          <span class="soft" id="field-tank"></span>
+          <div><p class="eyebrow field-eyebrow">LIVE MODEL · 64 PLOTS</p><h2 id="field-title">Field digital twin</h2></div>
+          <div id="reservoir-hero" class="reservoir-hero" aria-label="Simulated shared reservoir level">
+            <svg id="reservoir-vessel" class="reservoir-vessel" viewBox="0 0 38 52" role="img" aria-label="Reservoir fill level">
+              <path d="M7 4h24v38a6 6 0 01-6 6H13a6 6 0 01-6-6z" fill="#101b20" stroke="#57717b" stroke-width="1.5"/>
+              <path d="M10 11h18v30a4 4 0 01-4 4h-10a4 4 0 01-4-4z" fill="#0b171d"/>
+              <rect id="tank-fill" x="10" y="14" width="18" height="27" rx="2" fill="url(#tank-gradient)"/>
+              <defs><linearGradient id="tank-gradient" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#54d7e8"/><stop offset="1" stop-color="#1488b6"/></linearGradient></defs>
+              <path d="M7 8h24" stroke="#9bc4c5" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+            <span id="field-tank" class="reservoir-readout"></span>
+          </div>
         </div>
+        <p class="field-caption">Each tile is one model plot. Select a tile for the sensor, agent estimate, forecast, and decision record.</p>
+        <div class="field-toolbar" role="group" aria-label="Field visualization layer"><span>Visualize</span><button type="button" data-field-layer="moisture" aria-pressed="true">Moisture</button><button type="button" data-field-layer="forecast" aria-pressed="false">Forecast</button><button type="button" data-field-layer="water" aria-pressed="false">Water delivered</button><button type="button" data-field-layer="demand" aria-pressed="false">Agent demand</button></div>
         <div class="legend" aria-label="Soil moisture legend" id="legend"></div>
         <div class="field-scroll"><div class="field" id="field"></div></div>
       </section>
@@ -134,6 +147,19 @@
       </div>
     </div>
 
+    <section class="card decision-card" aria-labelledby="decision-board-title">
+      <div class="card-head"><div><p class="eyebrow">ALLOCATION WORKSPACE</p><h2 id="decision-board-title">Manager decision board</h2></div><span class="small soft" id="decision-board-cycle">Waiting to start</span></div>
+      <p class="soft small">Compare requests with authorized and delivered water. Open Water negotiation for the offer and response record.</p>
+      <div id="decision-board"></div>
+      <details class="disclosure" id="negotiation-panel"><summary>Water negotiation <span class="small muted">Offers, responses, confirmations</span></summary><div id="negotiation"></div></details>
+    </section>
+
+    <section class="card agent-network-card" aria-labelledby="agent-network-title">
+      <div class="card-head"><div><p class="eyebrow">ACTUAL MESSAGE BUS ACTIVITY</p><h2 id="agent-network-title">Agent network</h2></div><span id="network-cycle" class="mono small muted">Waiting for a cycle</span></div>
+      <p class="small soft">Lines appear only for messages recorded by the current simulation cycle. Zone and Manager nodes show the system’s configured roles.</p>
+      <div id="agent-network" class="agent-network"></div>
+    </section>
+
     <section class="card" aria-labelledby="outcomes-title">
       <div class="card-head"><h2 id="outcomes-title">Did watering work?</h2><span class="small soft" id="outcomes-summary">Waiting for observations</span></div>
       <p class="soft small">Agents compare later sensor readings with the expected response. Three failed observation windows open an investigation; noisy readings may remain inconclusive.</p>
@@ -141,13 +167,14 @@
     </section>
 
     <details class="card disclosure" id="moisture-history">
-      <summary>Moisture history</summary>
+      <summary>Moisture history <span id="chart-range" class="small muted">Zone averages · percent of available water</span></summary>
       <div class="chart-legend" id="chart-legend"></div>
       <div class="chart" id="chart"><div class="chart-tip" id="chart-tip" hidden></div></div>
     </details>
   </main>
 
   <main id="details-view" hidden>
+    <section class="intelligence-header"><p class="eyebrow">SIMULATION TRACE · MESSAGE BUS</p><h1>Intelligence</h1><p>Inspect what the zone agents reported, how the Manager allocated water, and what happened in the model.</p></section>
     <section class="card messages" aria-labelledby="msg-title">
       <div><h2 id="msg-title">Agent messages</h2>
         <p class="note">The conversation between the four zone agents and the Manager. Identical messages in a row are folded into one entry.</p></div>
@@ -180,6 +207,7 @@
   </main>
 
   <main id="runs-view" hidden>
+    <section class="intelligence-header"><p class="eyebrow">SCENARIO LIBRARY · SAVED MODEL STATES</p><h1>Run archive</h1><p>Save, compare, and report on simulation runs stored on this computer.</p></section>
     <section class="card run-history-head">
       <div class="card-head"><div><h2>Saved runs</h2>
         <p class="note">Save a simulation snapshot, then compare up to four runs. Saved runs remain after resets and server restarts.</p></div>

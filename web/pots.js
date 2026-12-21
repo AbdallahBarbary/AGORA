@@ -185,6 +185,7 @@ function drawCards() {
           <option value="">Confirm crop…</option>${crops.map(c => '<option>' + c + '</option>').join('')}
         </select>
       </div>
+      <div class="station-meta" id="station-meta${i}" role="group" aria-label="Station assignment, calibration, sensor and dose status"></div>
       <div class="card-head"><strong class="value" id="level${i}">—</strong><span class="soft" id="line${i}"></span></div>
       <div class="bar"><span id="fill${i}"></span><i id="mark${i}"></i></div>
       <div class="metrics">
@@ -245,6 +246,7 @@ function drawCards() {
       };
     }
   });
+  updateStationMeta();
   el('pump-controls').hidden = preview;
 }
 // Experimental one-day extrapolation from recent tests of the same pot.
@@ -310,6 +312,29 @@ function showDecision(result) {
   const i = result.next;
   el('priority').textContent = i === null ? 'No dose authorized' :
     'First · ' + positions[i] + ' / ' + result.pots[i].crop + ' · ' + ml(result.pots[i].allocated_ml);
+  updateStationMeta();
+}
+function updateStationMeta() {
+  positions.forEach((_,i) => {
+    const p = settings.pots[i] || {};
+    const calibrated = [p.dry,p.wet,p.capacity_ml,p.rate].every(Number.isFinite) &&
+      Math.abs(p.dry-p.wet) >= 50 && p.capacity_ml > 0 && p.rate >= .2 && p.rate <= 60;
+    const row = el('station-meta'+i);
+    if (!row) return;
+    if (preview) {
+      row.innerHTML = '<span class="station-state sample-state">Sample input</span><span class="station-detail">No physical sensor or pump status</span>';
+      return;
+    }
+    const tag = assigned[i];
+    const followup = p.response?.after != null
+      ? 'Follow-up ' + pct(p.response.before) + ' → ' + pct(p.response.after)
+      : p.last_water_s ? 'Pulse recorded · follow-up pending' : 'No pulse recorded';
+    row.innerHTML = `<span class="station-state ${tag ? 'assigned-state' : 'pending-state'}">${tag ? 'Tag assigned' : 'No tag assigned'}</span>
+      <span class="station-state ${calibrated ? 'assigned-state' : 'pending-state'}">${calibrated ? 'Calibrated' : 'Calibration needed'}</span>
+      <span class="station-detail">${p.rate >= .2 && p.rate <= 60 ? 'Pump flow ' + Number(p.rate).toFixed(1) + ' mL/s' : 'Pump flow not set'}</span>
+      <span class="station-detail">${frame ? 'A' + i + ' · ADC ' + frame.raw[i] + ' · read ' + new Date(frame.time).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}) : 'Waiting for valid sensor frame'}</span>
+      <span class="station-detail">Dose · ${job?.i === i ? 'pulse running' : settings.locked ? 'paused for inspection' : followup}</span>`;
+  });
 }
 function budget() {
   const limit = Math.max(0,Math.min(40,numeric('budget') ?? 0));
@@ -454,11 +479,12 @@ function receive(line) {
   if (!f || (frame && f.id <= frame.id && !(frame.id > 65520 && f.id < 16))) return;
   const first = !frame;
   frame = f;
-  el('mode').textContent = 'USB live';
+  el('mode').textContent = 'Live frame verified';
   el('mode').classList.add('live');
   f.raw.forEach((v,i) => { el('raw'+i).textContent = 'ADC ' + v; });
-  el('connection').textContent = 'AgoraRelay · receiving live moisture readings';
+  el('connection').textContent = 'Verified live data · valid moisture frame received from AgoraRelay.';
   el('tank').textContent = f.wet ? 'Water above float' : 'Water low or float disconnected';
+  updateStationMeta();
   if (!f.wet) settle();
   if (job) {
     if (!f.wet || Date.now()-job.start > job.ms+900 || (f.running && f.running !== job.i+1)) stop('Pulse interrupted.');

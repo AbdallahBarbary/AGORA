@@ -34,3 +34,70 @@ details p{margin:10px 0}
 #vision video,#vision canvas{max-width:100%}
 summary{font-size:14px}
 @media(max-width:740px){#pots{grid-template-columns:100%}.wrap{padding-left:12px;padding-right:12px}.topbar-in{gap:8px}.card{padding:14px}.metrics strong{font-size:15px}.ctl-row{gap:7px}#mode{font-size:12px}}
+
+/* Physical four-station workflow */
+.relay-eyebrow{margin:8px 0 5px}
+.relay-note{display:flex;align-items:center;gap:12px;padding:14px 16px;border-radius:14px;border:1px solid #cbdccf;background:linear-gradient(120deg,#edf5ec,#f8faf5)}
+.relay-note p{flex:1;color:var(--soft);font-size:13px}.relay-note p strong{color:var(--text)}
+.relay-note-icon{display:grid;place-items:center;flex:0 0 28px;width:28px;height:28px;border-radius:50%;background:#e0eee2;color:#286540;font-weight:700}
+.mode-pill{white-space:nowrap;border-radius:999px;padding:6px 10px;background:#fff2d8;border:1px solid #e8d4a5;color:#775515;font-size:11px;font-weight:700;letter-spacing:.03em}
+.mode-pill.live{background:#e5f2e7;border-color:#bdd5c3;color:#245a38}
+#pots{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+#pots>.card{padding:20px;border-radius:16px}
+#pots .value{font-size:32px;letter-spacing:-1px;color:#214b31}
+#pots .bar{height:10px;background:#e5ece3;border-radius:999px;overflow:visible}
+.card[data-first="true"]{border-color:#72a47d;box-shadow:0 0 0 1px rgba(65,134,81,.1),0 8px 24px rgba(32,53,37,.06)}
+.station-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.station-state{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border:1px solid var(--border);border-radius:999px;font-size:11px;font-weight:700}
+.station-state::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.sample-state{background:#fff5dc;color:#70551b;border-color:#e8d4a5}.assigned-state{background:#e5f2e7;color:#245a38;border-color:#bdd5c3}.pending-state{background:#fff2d8;color:#775515;border-color:#e8d4a5}
+.station-detail{font-size:11px;color:var(--muted);padding-left:3px}
+#priority{margin-right:auto;color:#176d55;font-size:15px}
+#stop{color:var(--crit);border-color:#d9aaa0}
+#feedback{color:#775515;background:#fff5dc;border-radius:9px;padding:8px 10px}
+#feedback:empty{display:none}
+#tags,#manager-pots{border-radius:16px}
+#watering-log{padding-left:22px;color:var(--soft)}#watering-log li+li{margin-top:5px}
+@media(max-width:740px){#pots{grid-template-columns:1fr}.wrap{padding-left:12px;padding-right:12px}.topbar-in{gap:8px}.card{padding:14px}.metrics strong{font-size:15px}.ctl-row{gap:7px}.relay-note{align-items:flex-start;flex-wrap:wrap}.relay-note p{flex-basis:calc(100% - 42px)}.mode-pill{margin-left:40px}}
+.relay-note{background:linear-gradient(130deg,rgba(17,36,32,.94),rgba(14,25,28,.94));border-color:#2b4c43}.relay-note p{color:#b2c3c0}.relay-note p strong{color:#edf6f1}.relay-note-icon{background:#15362a;color:#7be0ad}.mode-pill{background:#2d2519;border-color:#614a25;color:#ffd078}.mode-pill.live{background:#102a20;border-color:#2a6044;color:#8fe1b3}.station-state{background:#101c20;border-color:#2b3d42}.sample-state,.pending-state{background:#2a2318;color:#ffd078;border-color:#5b4828}.assigned-state{background:#102a20;color:#8fe1b3;border-color:#28523e}.station-detail{color:#82979b}#priority{color:#6fdbad}#feedback{color:#ffd078;background:#2a2318;border:1px solid #5b4828}#feedback:empty{display:none}#stop{color:#ff8990;border-color:#7c3d46}
+.relay-body{min-height:100vh;background:radial-gradient(ellipse at 82% 2%,rgba(22,92,96,.1),transparent 34%),var(--bg)}.relay-body .topbar{position:sticky;inset:0 0 auto;width:100%;height:auto;padding:0;border:0;border-bottom:1px solid #26383d;border-radius:0;background:rgba(9,15,18,.96);box-shadow:0 8px 22px rgba(0,0,0,.16)}.relay-body .topbar-in{width:min(100%,1150px);height:auto;margin:0 auto;padding:13px 20px;display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:14px}.relay-body .topbar-in>a{color:#67c9a0;font-size:12px;font-weight:600;text-decoration:none}.relay-body .topbar-in>a:hover{color:#a7f0c5}.relay-body .page{max-width:1150px;margin:0 auto;padding:30px 20px 52px;gap:16px}.relay-body h1{color:#edf7f3;font-size:clamp(2rem,4vw,2.7rem);letter-spacing:-.045em}.relay-body #manager-pots{background:linear-gradient(150deg,#142127,#0e181c)}.relay-body #pots>.card{background:linear-gradient(155deg,#142127,#0e181c)}
+@media(max-width:740px){.relay-body .topbar{position:sticky;inset:0 0 auto;width:100%;height:auto}.relay-body .topbar-in{padding:12px}.relay-body .page{padding:18px 12px 32px}.relay-body .relay-note{align-items:flex-start;flex-wrap:wrap}.relay-body .relay-note p{flex-basis:calc(100% - 42px)}.relay-body .mode-pill{margin-left:40px}}
+
+/* Keep the four-station workflow on AGORA's darker navy surfaces. */
+.relay-body{background:radial-gradient(ellipse at 80% 0%,rgba(12,62,78,.12),transparent 38%),#070c10;color:#eaf2f3}
+.relay-body .topbar.relay-topbar{position:fixed;inset:0 auto 0 0;width:72px;height:100dvh;padding:0;background:#080e12;border-right:1px solid #1a2b31;border-bottom:0;box-shadow:8px 0 28px rgba(0,0,0,.22);transition:width .22s cubic-bezier(.2,.75,.2,1),box-shadow .22s ease}
+.relay-body .topbar.relay-topbar:hover:not(.manually-collapsed),.relay-body .topbar.relay-topbar.expanded{width:224px;box-shadow:14px 0 38px rgba(0,0,0,.34)}
+.relay-body .topbar.relay-topbar .topbar-in{width:100%;height:100%;margin:0;padding:17px 10px 14px;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:0}
+.relay-body .relay-brand{width:100%;height:46px;min-height:46px;display:flex;flex-direction:row;align-items:center;justify-content:center;gap:9px;padding:0 9px;border:1px solid transparent;border-radius:12px;color:#09b6d2;text-decoration:none;overflow:hidden}
+.relay-body .relay-brand:hover{background:#112027;border-color:#203941}
+.relay-body .relay-brand svg{width:24px;height:24px;flex:0 0 24px}
+.relay-body .relay-brand .brand-name{display:none;color:#edf4f6;font-size:15px;letter-spacing:.1em}
+.relay-body .topbar.relay-topbar:hover:not(.manually-collapsed) .relay-brand,.relay-body .topbar.relay-topbar.expanded .relay-brand{justify-content:flex-start}
+.relay-body .topbar.relay-topbar:hover:not(.manually-collapsed) .relay-brand .brand-name,.relay-body .topbar.relay-topbar.expanded .relay-brand .brand-name{display:block}
+.relay-body .relay-nav-toggle{width:38px;height:38px;min-height:38px;margin:10px auto 0;display:grid;place-items:center;border:1px solid #20343d;border-radius:10px;background:#0c171c;color:#9ab0b8}
+.relay-body .relay-nav-toggle:hover{background:#13232a;color:#e4f0f3}
+.relay-body .relay-nav-toggle svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round}
+.relay-body .relay-views{width:100%;height:0;max-height:0;margin:12px 0 0;display:flex;flex-direction:column;align-items:stretch;gap:6px;overflow:hidden;visibility:hidden;opacity:0;pointer-events:none;transition:opacity .16s ease,visibility .16s ease,height .2s ease}
+.relay-body .topbar.relay-topbar:hover:not(.manually-collapsed) .relay-views,.relay-body .topbar.relay-topbar.expanded .relay-views{height:auto;max-height:calc(100dvh - 130px);overflow:visible;visibility:visible;opacity:1;pointer-events:auto}
+.relay-body .relay-nav-link{position:relative;width:50px;height:48px;min-height:48px;margin-inline:auto;padding:0;display:flex;align-items:center;justify-content:center;gap:12px;border:1px solid transparent;border-radius:11px;color:#9aafbe;text-decoration:none;transition:width .2s ease,background .16s ease,border-color .16s ease,color .16s ease}
+.relay-body .relay-nav-link svg{width:19px;height:19px;flex:0 0 19px;fill:none;stroke:currentColor;stroke-width:1.55;stroke-linecap:round;stroke-linejoin:round}
+.relay-body .relay-nav-link:hover{background:#14252c;border-color:#29424c;color:#e5f5fb}
+.relay-body .relay-nav-link[aria-current=page]{background:#10303a;border-color:#1f5662;color:#80e3ee}
+.relay-body .topbar.relay-topbar:hover:not(.manually-collapsed) .relay-nav-link,.relay-body .topbar.relay-topbar.expanded .relay-nav-link{width:100%;justify-content:flex-start;padding:0 12px}
+.relay-body .topbar.relay-topbar:hover:not(.manually-collapsed) .relay-nav-link .nav-label,.relay-body .topbar.relay-topbar.expanded .relay-nav-link .nav-label{position:static;width:auto;height:auto;padding:0;margin:0;overflow:visible;clip:auto;white-space:nowrap;font-size:12px}
+.relay-body .page{width:calc(100% - 72px);max-width:1150px;margin:0 0 0 72px;padding:30px 30px 52px;gap:16px}
+.relay-body .card,.relay-body #pots>.card{background:linear-gradient(150deg,#101b22,#0c151b);border-color:#1d323a}
+.relay-body #pots .value{color:#65d9a5}
+.relay-body .relay-note{background:linear-gradient(130deg,#0e1b20,#0c151b);border-color:#203943}
+.relay-body #manager-pots{background:linear-gradient(150deg,#0f1b20,#0b1419)}
+@media(max-width:850px){
+  .relay-body .topbar.relay-topbar,.relay-body .topbar.relay-topbar:hover:not(.manually-collapsed),.relay-body .topbar.relay-topbar.expanded{position:sticky;inset:0;width:100%;height:auto;padding:0;border:0;border-bottom:1px solid #1a2b31;border-radius:0;background:rgba(8,14,18,.97);box-shadow:0 8px 24px rgba(0,0,0,.24)}
+  .relay-body .topbar.relay-topbar .topbar-in{height:auto;width:100%;margin:0;padding:10px 14px;flex-direction:row;align-items:center;justify-content:space-between;gap:12px}
+  .relay-body .relay-brand{width:auto;min-width:46px;justify-content:flex-start}.relay-body .relay-brand .brand-name{display:block}
+  .relay-body .relay-nav-toggle{display:none}
+  .relay-body .relay-views,.relay-body .topbar.relay-topbar:hover:not(.manually-collapsed) .relay-views,.relay-body .topbar.relay-topbar.expanded .relay-views{width:auto;height:auto;max-height:none;margin:0;flex-direction:row;justify-content:flex-end;gap:5px;overflow:visible;visibility:visible;opacity:1;pointer-events:auto}
+  .relay-body .relay-nav-link,.relay-body .topbar.relay-topbar:hover:not(.manually-collapsed) .relay-nav-link,.relay-body .topbar.relay-topbar.expanded .relay-nav-link{width:auto;min-width:44px;height:42px;min-height:42px;margin:0;padding:0 9px;justify-content:center;gap:7px}
+  .relay-body .topbar.relay-topbar:hover:not(.manually-collapsed) .relay-nav-link .nav-label,.relay-body .topbar.relay-topbar.expanded .relay-nav-link .nav-label{font-size:11px}
+  .relay-body .page{width:100%;max-width:none;margin:0;padding:20px 16px 36px}
+}
+@media(prefers-reduced-motion:reduce){.relay-body .relay-views,.relay-body .relay-topbar,.relay-body .relay-brand,.relay-body .relay-nav-link{transition:none!important}}

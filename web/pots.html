@@ -7,16 +7,34 @@
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/pots.css">
 </head>
-<body>
-<header class="topbar"><div class="wrap topbar-in">
-  <strong class="brand-name">AGORA</strong><a href="/">← Field simulation</a>
-  <span id="mode">Sample readings</span>
-</div></header>
+<body class="relay-body">
+<header class="topbar relay-topbar">
+  <div class="topbar-in">
+    <a class="brand relay-brand" href="/" aria-label="AGORA home">
+      <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 2.5c-3 4-4.6 6.4-4.6 8.6a4.6 4.6 0 009.2 0c0-2.2-1.6-4.6-4.6-8.6z" fill="currentColor"/></svg>
+      <span class="brand-name">AGORA</span>
+    </a>
+    <button type="button" class="relay-nav-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="relay-navigation" title="Open navigation">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
+    <nav class="views relay-views" id="relay-navigation" aria-label="AGORA navigation">
+      <a class="relay-nav-link" href="/" aria-label="Simulated farm" title="Simulated farm"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11.5L12 4l9 7.5M5.5 10v9h5v-5h3v5h5v-9"/></svg><span class="nav-label">Farm</span></a>
+      <a class="relay-nav-link" href="/relay" aria-current="page" aria-label="RFID pots" title="RFID pots"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2.5v2M15 2.5v2M9 19v2.5M15 19v2.5M2.5 9H5M2.5 15H5M19 9h2.5M19 15h2.5M9 10h6v4H9z"/></svg><span class="nav-label">RFID pots</span></a>
+    </nav>
+  </div>
+</header>
 <main class="wrap page">
   <div class="card-head"><div>
     <h1>RFID pots</h1>
-    <p id="connection" role="status" class="soft">Practice with sample data. Pumps are disabled.</p>
+    <p class="eyebrow relay-eyebrow"><span class="mode-dot" aria-hidden="true"></span> PHYSICAL HARDWARE WORKFLOW</p>
+    <p id="connection" role="status" class="soft">Practice preview · sample data only · pumps disabled.</p>
   </div><button class="btn primary" id="connect">Connect Uno</button></div>
+
+  <section class="relay-note" aria-label="Preview and hardware distinction">
+    <span class="relay-note-icon" aria-hidden="true">i</span>
+    <p><strong>Preview and hardware are separate.</strong> Preview uses editable sample inputs and cannot run a pump. Live status appears only after this page receives a valid frame from the connected Uno.</p>
+    <span id="mode" class="mode-pill">Sample preview</span>
+  </section>
 
   <section class="card" id="tags" hidden>
     <h2>Scan a pot</h2>
@@ -64,4 +82,25 @@
 </main>
 <script src="/pot-vision.js"></script>
 <script src="/pots.js"></script>
+<script>
+  const relayTopbar = document.querySelector('.relay-topbar');
+  const relayNavToggle = document.querySelector('.relay-nav-toggle');
+  relayNavToggle.addEventListener('click', () => {
+    const expanded = !relayTopbar.classList.contains('expanded');
+    relayTopbar.classList.toggle('expanded', expanded);
+    relayTopbar.classList.toggle('manually-collapsed', !expanded);
+    relayNavToggle.setAttribute('aria-expanded', String(expanded));
+    relayNavToggle.setAttribute('aria-label', expanded ? 'Close navigation' : 'Open navigation');
+    relayNavToggle.title = expanded ? 'Close navigation' : 'Open navigation';
+  });
+  relayTopbar.addEventListener('pointerleave', () => relayTopbar.classList.remove('manually-collapsed'));
+  relayTopbar.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && relayTopbar.classList.contains('expanded')) {
+      relayTopbar.classList.remove('expanded');
+      relayTopbar.classList.add('manually-collapsed');
+      relayNavToggle.setAttribute('aria-expanded', 'false');
+      relayNavToggle.focus();
+    }
+  });
+</script>
 </body></html>
