@@ -368,16 +368,13 @@ class ManagerAgent:
                  'Plot delivery limit reached.' if config and d['allocated'] >= config.plot_budget - 1e-8 else
                  'Available delivery went to higher-ranked needs.' if d['allocated'] < d['amount'] - 1e-8 else 'Request covered.'))
 
-    def opening_offers(self, requests, tank, config):
-        return opening_offer(requests, tank, config)
-
     def negotiate(self, bus, cycle, requests, tank, config, ask_zones):
         conversation = self.send_offers(bus, cycle, requests, tank, config)
         ask_zones()
         return self.read_responses(bus, cycle, conversation, requests, config)
 
     def send_offers(self, bus, cycle, requests, tank, config):
-        offers = self.opening_offers(requests, tank, config)
+        offers = opening_offer(requests, tank, config)
         conversation = f'water-{cycle}'
         deficits = {r['cell']: max(0.0, min(r['minimum_dose'], r['amount'], config.plot_budget) - offers[r['cell']]) for r in requests}
         for zone in dict.fromkeys(r['zone'] for r in requests):

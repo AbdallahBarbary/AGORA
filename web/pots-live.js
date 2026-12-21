@@ -221,15 +221,10 @@ function showTank(tank) {
     note('tank-note', 'Not set. Type how much water is in the tank and the agents will share it out as it runs down.');
     return;
   }
-  const share = x => Math.max(0, Math.min(100, 100 * x / tank.start_ml)) + '%', low = tank.left_ml <= tank.reserve_ml;
   $live('tank-left').textContent = 'About ' + ml(tank.left_ml) + ' of ' + ml(tank.start_ml) + ' left · ' + ml(tank.promised_ml) + ' promised to pots';
-  $live('tank-fill').style.width = share(tank.left_ml);
-  $live('tank-reserve').style.left = share(tank.reserve_ml);
-  $live('tank-reserve').hidden = !tank.reserve_ml;
+  $live('tank-fill').style.width = Math.max(0, Math.min(100, 100 * tank.left_ml / tank.start_ml)) + '%';
   note('tank-note', (tank.left_ml <= 0 ? 'The tank should be empty. Refill it and set the new amount.' :
-    'Water price ×' + tank.price.toFixed(2) + '. ' + (tank.reserve_ml ? (low ? 'What is left is kept for critical pots.' :
-      'The last ' + ml(tank.reserve_ml) + ' is kept for critical pots.') : '')) +
-    ' Estimated from pump time. If the float reads low, the pumps stop whatever this says.');
+    'Water price ×' + tank.price.toFixed(2) + '.') + ' Estimated from pump time. If the float reads low, the pumps stop whatever this says.');
 }
 async function setTank() {
   const amount = numberFrom('tank-ml');

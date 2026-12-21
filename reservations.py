@@ -4,8 +4,8 @@ A pot asks for an amount, its earliest slot and its latest useful slot. Reservat
 limits: a slot's water budget, at most one dose per pot per slot, and one reservation per pot per
 slot. Two pots that want more than a slot holds are in dispute. The winner is decided by critical
 need, then whether it was served this round (a pot just watered yields, so one pot can't keep every
-slot), then the sooner deadline, then the longer wait, then the pot's number. The loser moves to the
-next slot, even past its deadline (marked late). After MAX_RETRIES moves its need is recorded as unmet.
+slot), then the sooner deadline, then how far below its limit it is now and in an hour, then the longer
+wait, then the pot's number. The loser moves to the next slot, even past its deadline (marked late). After MAX_RETRIES moves its need is recorded as unmet.
 
 States: reserved (waiting for its slot), delivered, released (need gone, water returned),
 moved (lost a dispute and rebooked later), expired (slot passed without full delivery).
@@ -19,10 +19,11 @@ HORIZON = 6          # slots ahead a pot without a falling trend may book (30 mi
 
 
 def rank(request):
-    """Lower sorts first: critical need, not just served, sooner deadline, longer wait, pot number."""
-    deadline = request.get('latest')
+    """Lower sorts first: critical need, not just served, sooner deadline, further below its limit now,
+    then in an hour, longer wait, pot number."""
+    deadline, (now, later) = request.get('latest'), request.get('below', (0, 0))
     return (request.get('priority') != 'critical', bool(request.get('served')),
-            float('inf') if deadline is None else deadline, -request.get('wait', 0), request['pot'])
+            float('inf') if deadline is None else deadline, -now, -later, -request.get('wait', 0), request['pot'])
 
 
 class ReservationBook:
@@ -43,10 +44,9 @@ class ReservationBook:
     def booked(self, slot):
         return sum(r['amount'] - r['delivered'] for r in self.active(slot))
 
-    def promised(self, pot=None, critical=None):
-        """mL reserved in every slot and not delivered yet, for one pot or one kind of need."""
-        return sum(r['amount'] - r['delivered'] for r in self.active(pot=pot)
-                   if critical is None or (r['priority'] == 'critical') == critical)
+    def promised(self, pot=None):
+        """mL reserved in every slot and not delivered yet, for one pot or all of them."""
+        return sum(r['amount'] - r['delivered'] for r in self.active(pot=pot))
 
     def free(self, slot):
         return max(0.0, self.capacity.get(slot, 0.0) - self.booked(slot))
@@ -105,20 +105,17 @@ class ReservationBook:
             if excess > EPSILON:
                 self.note(slot, 'released', pot, f"Released {self.cut(r, excess):.1f} mL in slot {slot}: it needs less now.")
 
-    def fit(self, now, supply, for_normal):
-        """Keep every promise within the tank: `supply` mL in all, `for_normal` mL of it for needs
-        that aren't critical. Cuts the latest slots first, then the lowest-ranked pots."""
+    def fit(self, now, supply):
+        """Keep every promise within the `supply` mL left in the tank. Cuts the latest slots first,
+        then the lowest-ranked pots."""
         self.supply = supply
-        for allowed, everyone in ((for_normal, False), (supply, True)):
-            holders = [r for r in self.active() if everyone or r['priority'] != 'critical']
-            excess = sum(r['amount'] - r['delivered'] for r in holders) - allowed
-            for r in sorted(holders, key=lambda r: (r['slot'], rank(r)), reverse=True):
-                if excess <= EPSILON:
-                    break
-                given_back = self.cut(r, excess)
-                excess -= given_back
-                self.note(now, 'released', r['pot'], f"Released {given_back:.1f} mL in slot {r['slot']}: the tank " +
-                          ('can’t cover it.' if everyone else 'keeps its last water for critical pots.'))
+        excess = self.promised() - supply
+        for r in sorted(self.active(), key=lambda r: (r['slot'], rank(r)), reverse=True):
+            if excess <= EPSILON:
+                return
+            given_back = self.cut(r, excess)
+            excess -= given_back
+            self.note(now, 'released', r['pot'], f"Released {given_back:.1f} mL in slot {r['slot']}: the tank can’t cover it.")
 
     def start_early(self, slot):
         """The round of `slot` is replaced by a new one before its time was up. Every booking moves
@@ -154,7 +151,7 @@ class ReservationBook:
             self.note(slot, 'disputed', holder['pot'], f"Slot {slot} has less water than reserved; "
                       f"{amount:.1f} mL moved to a later slot.")
             moved = dict(pot=holder['pot'], amount=amount, earliest=slot + 1, latest=holder['latest'],
-                         priority=holder['priority'], wait=holder['wait'], served=holder['served'],
+                         priority=holder['priority'], below=holder['below'], wait=holder['wait'], served=holder['served'],
                          retries=holder['retries'] + 1)
             if moved['retries'] > MAX_RETRIES:
                 self.unmet.append(dict(pot=holder['pot'], amount=holder['amount'], slot=slot, priority=holder['priority']))
@@ -174,7 +171,8 @@ class ReservationBook:
 
     def reserve(self, request, slot, amount):
         r = dict(id=self.next_id, pot=request['pot'], slot=slot, amount=amount, delivered=0.0, state='reserved',
-                 priority=request.get('priority'), latest=request.get('latest'), wait=request.get('wait', 0),
+                 priority=request.get('priority'), latest=request.get('latest'),
+                 below=request.get('below', (0, 0)), wait=request.get('wait', 0),
                  served=bool(request.get('served')), retries=request.get('retries', 0), made_in=request.get('now'),
                  late=request.get('latest') is not None and slot > request['latest'])
         self.next_id += 1
@@ -216,9 +214,9 @@ class ReservationBook:
                 return
             holder['state'] = 'moved'
             self.note(slot, 'disputed', holder['pot'], f"Lost slot {slot} to station {request['pot'] + 1}, "
-                      f"which ranks higher (critical need, deadline, wait, then pot number).", winner=request['pot'])
+                      f"which ranks higher (critical need, deadline, distance below its limit, wait, then pot number).", winner=request['pot'])
             moved = dict(pot=holder['pot'], amount=holder['amount'], earliest=slot + 1, latest=holder['latest'],
-                         priority=holder['priority'], wait=holder['wait'], served=holder['served'],
+                         priority=holder['priority'], below=holder['below'], wait=holder['wait'], served=holder['served'],
                          retries=holder['retries'] + 1)
             if moved['retries'] > MAX_RETRIES:
                 self.unmet.append(dict(pot=holder['pot'], amount=holder['amount'], slot=slot, priority=holder['priority']))

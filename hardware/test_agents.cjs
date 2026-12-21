@@ -77,8 +77,8 @@ async function test() {
     await page.locator('#agent-messages summary').click();
     const feed = await page.innerText('#agent-feed');
     assert.match(feed, /Manager → all agents · Tank 10 mL/);
-    assert.match(feed, /North → Manager · I’m dry\. I’d like 50 mL and need at least 20 mL, now\./);
-    assert.doesNotMatch(feed.split('\n').filter(line => line.includes('→ Manager')).join('\n'), /%|FAO|forecast/i);
+    assert.match(feed, /North → Manager · I’m 10% below my limit, and I don’t know yet where I’ll be in an hour\. I can’t wait\. I’d like 50 mL and need at least 20 mL\./);
+    assert.doesNotMatch(feed.split('\n').filter(line => line.includes('→ Manager')).join('\n'), /\b50%|\b60%|FAO/);
     assert.doesNotMatch(feed, / L\b/);
 
     // With the agents deciding, resume: the pulse follows the agents' allocation.

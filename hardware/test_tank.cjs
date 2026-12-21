@@ -82,7 +82,7 @@ async function test() {
     await page.fill('#tank-ml', '100');
     await page.press('#tank-ml', 'Enter');
     await page.waitForFunction(() => /About 100 mL of 100 mL left/.test(document.querySelector('#tank-left').textContent));
-    assert.match(await page.innerText('#tank-note'), /Water price ×1\.00\. The last 20 mL is kept for critical pots\..*float reads low/);
+    assert.match(await page.innerText('#tank-note'), /Water price ×1\.00\. Estimated from pump time\. If the float reads low/);
     await page.waitForFunction(() => /given 10 mL/.test(document.querySelector('#agent0').textContent) &&
       /reserved for round/.test(document.querySelector('#agent1').textContent));
     assert.equal(await page.isVisible('#agent-story'), false);

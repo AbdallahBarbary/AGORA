@@ -32,9 +32,8 @@ input[type=number]{width:110px}
 #agent-story small{color:var(--soft);margin-right:8px}
 #tank-panel{display:grid;gap:6px}
 #tank-panel[hidden]{display:none}
-#tank-bar{position:relative;height:9px;background:var(--control);border-radius:5px}
+#tank-bar{height:9px;background:var(--control);border-radius:5px}
 #tank-bar span{display:block;height:100%;border-radius:5px;background:var(--water-text)}
-#tank-bar i{position:absolute;top:-3px;height:15px;width:2px;background:var(--need)}
 #tank-note{margin:0;font-size:13px}
 #tank-note:empty{display:none}
 #pots label{font-size:13px;color:var(--soft)}

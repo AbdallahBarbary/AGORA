@@ -19,12 +19,13 @@ explain, it asks the Manager to hold its water, checks a few more readings, star
 and gives its water back. The Manager then shares the water again in a new round.
 
 Once the page says how much is in the tank, the Manager also keeps count of it: every pulse is taken
-off, water gets dearer as the tank empties, promises never exceed what is left, and the last part is
-kept for critical pots. It is an estimate from pump time; the float switch still has the final say.
+off, water gets dearer as the tank empties, and promises never exceed what is left. It is an
+estimate from pump time; the float switch still has the final say.
 
-Agents tell the Manager only what it needs to decide: their condition, how much water they would
-like and need at least, how soon, and how long they have waited. Moisture, stress lines and
-forecasts stay with the agent, on the pot cards and in the log.
+Agents tell the Manager only what it needs to decide: how far they are from their own limit now and
+in an hour, how long they can wait, how much water they would like and need at least, and how long
+they have waited. The moisture, the limit and the crop table behind that stay with the agent, on the
+pot cards and in the log.
 
 The agents decide the watering. Each zone agent turns its own raw probe value into moisture, judges
 whether to trust it, and asks for no water when it can't. pots.safety_problem is an independent
@@ -50,7 +51,7 @@ from crop_table import look_up
 from engine import Config
 from messaging import MessageBus
 from pots import MAX_DOSE_ML, MIN_SPAN_ADC, SOAK_SECONDS, WET_MARGIN, safety_problem
-from negotiation import KIND as NEGOTIATION, opening_offer
+from negotiation import KIND as NEGOTIATION
 from reservations import HORIZON, MAX_RETRIES, ReservationBook, rank
 from units import volume_text
 
@@ -74,10 +75,8 @@ HOLD_LIMIT = 30          # seconds the Manager waits for a pot that is checking 
 
 # The tank.
 MAX_TANK_ML = 10_000
-CRITICAL_SHARE = .2      # ASSUMPTION: last share of the tank kept for critical pots; 0 turns this off
 
 EPSILON = 1e-6
-CONDITIONS = dict(critical='I’m critically dry.', dry='I’m dry.', drying='I’ll be dry within the hour.', fine='I’m fine.')
 
 # Forecasting over 5-minute rounds: a one-hour look-ahead from at least 15 minutes of readings,
 # the same minimum the current rule uses. The tank is one round's budget (one full dose).
@@ -111,6 +110,16 @@ def pot_config(agent, capacity_ml, budget_ml):
                      capacity_ml=capacity_ml, round_budget_ml=budget_ml)
 
 
+def distance(points):
+    """How far below its limit a pot is, in words. Negative points are above it."""
+    return 'at' if points == 0 else f"{abs(points)}% {'below' if points > 0 else 'above'}"
+
+
+def wait_text(rounds):
+    minutes = 5 * max(1, round(rounds * ROUND_SECONDS / 300))      # an estimate, so to the nearest 5 minutes
+    return f'about {minutes} minutes' if minutes < 120 else f'about {round(minutes / 60)} hours'
+
+
 class TimedTrendForecaster:
     """Straight-line drying trend against real elapsed time, measured in rounds.
 
@@ -122,6 +131,10 @@ class TimedTrendForecaster:
     def __init__(self, min_trend, window):
         self.min_trend = min_trend
         self.times = deque(maxlen=window)
+
+    def knows_trend(self):
+        """Enough readings over enough time to say where the moisture is heading."""
+        return len(self.times) >= self.min_trend and self.times[-1] - self.times[0] >= (self.min_trend - 1) * ROUND_SECONDS
 
     def predict(self, readings, irrigation, horizon):
         added = [0.0]
@@ -454,40 +467,42 @@ class PotZoneAgent(BDIZoneAgent):
         previous = self.intentions.copy()
         mine, assessments = self.assess_zone(cycle, cells, readings, config)
         a = assessments[0]
-        state, need = self.condition(a, config), max(0.0, config.trigger - a['level']) * config.litres_per_point
+        need = max(0.0, config.trigger - a['level']) * config.litres_per_point
         bus.send(cycle, self.name, MANAGER, 'zone-evidence',
-                 dict(zone=self.name, condition=state, want_ml=a['amount'], need_ml=need),
-                 CONDITIONS[state] + (f' I need about {volume_text(need, self.unit)}.' if need > .05 else ''))
+                 dict(self.standing(a, config), want_ml=a['amount'], need_ml=need), self.standing_text(a, config))
         return mine, previous, assessments
 
-    @staticmethod
-    def condition(a, config):
-        if a['priority'] == 'critical':
-            return 'critical'
-        if a['level'] < config.trigger:
-            return 'dry'
-        return 'drying' if a['forecast'] < config.trigger else 'fine'
+    def standing(self, a, config):
+        """How far below its own limit it is now and in an hour, in whole points. None: not known yet.
+        The moisture and the limit themselves are never sent."""
+        return dict(zone=self.name, critical=a['priority'] == 'critical', below_now=round(config.trigger - a['level']),
+                    below_in_hour=round(config.trigger - a['forecast']) if self.forecaster.knows_trend() else None)
+
+    def standing_text(self, a, config):
+        s = self.standing(a, config)
+        later = s['below_in_hour']
+        return (('I’m critical. ' if s['critical'] else '') + f"I’m {distance(s['below_now'])} my limit, and " +
+                ('I don’t know yet where I’ll be in an hour.' if later is None else
+                 f"in an hour I’ll be {distance(later)}{' it' if later == 0 else ''}."))
 
     def publish_recommendations(self, bus, cycle, mine, assessments, config):
-        """One short answer: what it would like, what it needs at least and how soon, or no request."""
+        """One short answer: where it stands, how long it can wait and how much it wants, or no request."""
         a = assessments[0]
-        state, waited = self.condition(a, config), a.get('wait_rounds', 0)
+        standing, where, waited = self.standing(a, config), self.standing_text(a, config), a.get('wait_rounds', 0)
         if a['option'] == 'wait':
             peers = a['bdi'].get('shared_evidence', {}).get('zones')
             why = (f'I’ll wait so {_names(peers)} can go first.' if peers else
                    'My reading only just came back, so I’ll watch it before I ask.' if self.lost else
                    'I need no water this round.')
-            bus.send(cycle, self.name, MANAGER, 'zone-status', dict(zone=self.name, condition=state), f'{CONDITIONS[state]} {why}')
+            bus.send(cycle, self.name, MANAGER, 'zone-status', standing, f'{where} {why}')
         else:
             due, least = a['deadline_cycles'], a['minimum_dose']
-            when = ('no hurry' if due is None else 'now' if due == 0 else
-                    f'within {max(1, round(due * ROUND_SECONDS / 60))} minutes')
+            patience = ('I can’t wait.' if due == 0 else f'I can wait {wait_text(due)}.' if due is not None else
+                        'I can wait.' if self.forecaster.knows_trend() else 'I don’t know yet how long I can wait.')
             bus.send(cycle, self.name, MANAGER, 'recommendation',
-                     dict(cell=a['cell'], zone=self.name, condition=state, want_ml=a['amount'], need_ml=least,
-                          due_rounds=due, wait_rounds=waited),
-                     f"{CONDITIONS[state]} I’d like {volume_text(a['amount'], self.unit)}" +
-                     (f' and need at least {volume_text(least, self.unit)}, {when}.' if least > .05 else
-                      f' to finish my refill, {when}.') +
+                     dict(standing, cell=a['cell'], want_ml=a['amount'], need_ml=least, due_rounds=due, wait_rounds=waited),
+                     f"{where} {patience} I’d like {volume_text(a['amount'], self.unit)} and need at least "
+                     f'{volume_text(least, self.unit)}.' +
                      (f" I’ve waited {waited} round{'' if waited == 1 else 's'}." if waited else ''))
         status = a.get('outcome', {}).get('status')
         if status in ('suspect', 'investigate', 'recovered'):
@@ -532,24 +547,14 @@ class PotManager(ManagerAgent):
         self.fit_tank()
         self.wanted = self.wanted or bool(self.members)     # new terms for everyone
 
-    @property
-    def reserve_ml(self):
-        """The last water in the tank, kept for critical pots."""
-        return CRITICAL_SHARE * self.tank_start
-
     def fit_tank(self):
-        """Keep every promise within what is left; other needs stop at the critical reserve."""
+        """Keep every promise within what is left in the tank."""
         if self.tank_left is not None:
-            self.book.fit(self.round, self.tank_left, max(0.0, self.tank_left - self.reserve_ml))
+            self.book.fit(self.round, self.tank_left)
 
-    def unpromised(self, critical):
-        """mL that can still be promised to a pot in a later round."""
-        if self.tank_left is None:
-            return float('inf')
-        left = self.tank_left - self.book.promised()
-        if not critical:
-            left = min(left, self.tank_left - self.reserve_ml - self.book.promised(critical=False))
-        return max(0.0, left)
+    def unpromised(self):
+        """mL in the tank that no pot has been promised yet."""
+        return float('inf') if self.tank_left is None else max(0.0, self.tank_left - self.book.promised())
 
     def tank_price(self):
         return 1 + self.ac.scarcity_price * (1 - self.tank_left / self.tank_start)
@@ -558,7 +563,7 @@ class PotManager(ManagerAgent):
         if self.tank_left is None:
             return None
         return dict(start_ml=_ml(self.tank_start), left_ml=_ml(self.tank_left), promised_ml=_ml(self.book.promised()),
-                    reserve_ml=_ml(self.reserve_ml), price=self.tank_price())
+                    price=self.tank_price())
 
     def announce_round(self, bus):
         """Announce the water and its price. With a known tank, the price rises as it empties."""
@@ -566,8 +571,7 @@ class PotManager(ManagerAgent):
             self.announce(bus, self.round, self.round_budget)
             return
         price = self.tank_price()
-        why = ('The tank is empty.' if self.tank_left <= EPSILON else 'What is left is for critical pots only.'
-               if self.tank_left <= self.reserve_ml else 'Water gets dearer as the tank empties.')
+        why = 'The tank is empty.' if self.tank_left <= EPSILON else 'Water gets dearer as the tank empties.'
         bus.send(self.round, MANAGER, 'all', 'tank-status',
                  dict(tank=self.tank_left, start=self.tank_start, deliverable=self.round_budget, price=price),
                  f'Tank about {volume_text(self.tank_left, self.unit)} of {volume_text(self.tank_start, self.unit)}, '
@@ -711,8 +715,8 @@ class PotManager(ManagerAgent):
     def collect_outlook(self, bus, *args, **kwargs):
         """Put the agents' short reports into the form the shared outlook uses."""
         def read(short):
-            urgent = short['want_ml'] if short['condition'] == 'critical' else 0.0
-            return dict(zone=short['zone'], stressed=short['condition'] in ('critical', 'dry'), deficit=short['need_ml'],
+            urgent = short['want_ml'] if short['critical'] else 0.0
+            return dict(zone=short['zone'], stressed=short['critical'] or short['need_ml'] > 0, deficit=short['need_ml'],
                         urgent_demand=urgent, urgent_deliverable=min(urgent, MAX_DOSE_ML), drying_plots=[],
                         urgent_plots=[short['zone'] + ' pot'] if urgent else [])
         bus.inboxes[MANAGER] = [dict(m, body=read(m['body'])) if m['kind'] == 'zone-evidence' else m
@@ -721,8 +725,10 @@ class PotManager(ManagerAgent):
 
     def read_request(self, short):
         long_wait = short['wait_rounds'] >= MAX_WAIT_ROUNDS      # a long wait counts as urgent
-        return dict(cell=short['cell'], zone=short['zone'], crop=self.crops.get(short['zone']), condition=short['condition'],
-                    priority='critical' if short['condition'] == 'critical' else 'normal',
+        now, later = short['below_now'], short['below_in_hour']
+        return dict(cell=short['cell'], zone=short['zone'], crop=self.crops.get(short['zone']),
+                    priority='critical' if short['critical'] else 'normal',
+                    below=(now, now if later is None else later),   # not known yet: assume no change
                     amount=short['want_ml'], minimum_dose=short['need_ml'], wait_rounds=short['wait_rounds'],
                     deadline_cycles=0 if long_wait else short['due_rounds'], max_wait=long_wait)
 
@@ -736,7 +742,7 @@ class PotManager(ManagerAgent):
         for i, r in self.requests.items():
             self.book.shrink(i, self.round, r['amount'])
             for held in self.book.active(pot=i) if self.tank_left is not None else ():
-                held['priority'] = r['priority']     # it may have become critical since it booked, or stopped being so
+                held.update(priority=r['priority'], below=r['below'])     # as it stands now, not when it booked
         self.fit_tank()
         self.honoured = {i: sum(r['amount'] - r['delivered'] for r in self.book.active(self.round, i)) for i in range(4)}
         # Pots with a reservation for this slot are already served, so they don't compete again.
@@ -760,31 +766,14 @@ class PotManager(ManagerAgent):
     # ---------- who gets the water ----------
     @staticmethod
     def rank_need(r):
-        """Lower goes first: critical condition, sooner need, a long wait, more doses needed, longer wait, pot."""
-        due = r['deadline_cycles']
-        return (r['priority'] != 'critical', float('inf') if due is None else ceil(due), not r['max_wait'],
-                -ceil(r['minimum_dose'] / MAX_DOSE_ML - EPSILON), -r['wait_rounds'], ZONES.index(r['zone']))
-
-    def for_normal(self):
-        """mL that pots which aren't critical may still get this round, keeping the critical reserve."""
-        if self.tank_left is None:
-            return float('inf')
-        taken = sum(ml for i, ml in self.honoured.items() if self.requests.get(i, {}).get('priority') != 'critical')
-        return max(0.0, self.tank_left - self.reserve_ml - taken)
+        """Lower goes first: critical, sooner need, further below its limit now, then in an hour, longer wait, pot."""
+        due, (now, later) = r['deadline_cycles'], r['below']
+        return (r['priority'] != 'critical', float('inf') if due is None else ceil(due), -now, -later,
+                -r['wait_rounds'], ZONES.index(r['zone']))
 
     def allocate(self, requests, water, config=None):
-        """Rank by condition, urgency, amount and waiting time, within what the tank has left."""
-        given, spare = self.share_out(requests, water), self.for_normal()
-        normal = [r for r in requests if r['priority'] != 'critical']
-        if sum(given[r['cell']] for r in normal) > spare + EPSILON:
-            given.update(self.share_out(normal, min(water, spare)))
-            critical = [r for r in requests if r['priority'] == 'critical']
-            given.update(self.share_out(critical, water - sum(given[r['cell']] for r in normal)))
-        return given
-
-    def share_out(self, requests, water):
-        """First what pots need at least, then what they would like. Critical pots share in proportion
-        to their need, so one can't take it all."""
+        """First what pots need at least, then what they would like, by rank. Critical pots share in
+        proportion to their need, so one can't take it all."""
         given = {r['cell']: 0.0 for r in requests}
         cap = {r['cell']: min(MAX_DOSE_ML, r['amount'], r.get('current_cap', MAX_DOSE_ML)) for r in requests}
         least = {r['cell']: min(cap[r['cell']], r['minimum_dose']) for r in requests}
@@ -803,25 +792,13 @@ class PotManager(ManagerAgent):
                 water -= dose
         return given
 
-    def opening_offers(self, requests, tank, config):
-        """Never offer other needs the water kept for critical pots."""
-        offers, spare = opening_offer(requests, tank, config), self.for_normal()
-        normal = [r['cell'] for r in requests if r['priority'] != 'critical']
-        total = sum(offers[cell] for cell in normal)
-        if total > spare:
-            offers.update({cell: offers[cell] * spare / total for cell in normal})
-        return offers
-
     def explain(self, d, tank, config):
-        due, unit, most = d['deadline_cycles'], self.unit, min(d['amount'], MAX_DOSE_ML)
-        state = ('Critically dry' if d['condition'] == 'critical' else 'Dry now' if d['condition'] == 'dry' else
-                 'Topping up' if due is None else
-                 f'Dry in about {max(1, round(due * ROUND_SECONDS / 60))} min' if due else 'At its stress line')
+        unit = self.unit
+        state = ('Critical, ' if d['priority'] == 'critical' else '') + distance(d['below'][0]) + ' its limit'
+        state = state[0].upper() + state[1:]
         why = ('Request covered.' if d['allocated'] >= d['amount'] - EPSILON else
                'That is the most a pot can get in one round.' if d['allocated'] >= MAX_DOSE_ML - EPSILON else
                'The tank is empty.' if (tank if self.tank_left is None else self.tank_left) <= EPSILON else
-               f'The last {volume_text(self.reserve_ml, unit)} in the tank is kept for critical pots.'
-               if d['priority'] != 'critical' and self.for_normal() + EPSILON < most else
                'This round’s water is already used.' if tank <= EPSILON else 'Other pots’ needs came first.')
         return (f"{state}. Asked for {volume_text(d['amount'], unit)}, needs at least {volume_text(d['minimum_dose'], unit)}, "
                 f"gets {volume_text(d['allocated'], unit)}. {why}")
@@ -831,7 +808,7 @@ class PotManager(ManagerAgent):
         wanting, cycle = [], self.round
         for i, a in self.requests.items():
             d = self.decisions.get(i)
-            request = dict(pot=i, priority=a['priority'], wait=a.get('wait_rounds', 0),
+            request = dict(pot=i, priority=a['priority'], below=a['below'], wait=a.get('wait_rounds', 0),
                            latest=None if a.get('deadline_cycles') is None else cycle + max(1, ceil(a['deadline_cycles'])))
             if d and d['allocated'] > 0:
                 self.book.reserve(dict(request, now=cycle), cycle, min(d['allocated'], MAX_DOSE_ML))
@@ -843,7 +820,7 @@ class PotManager(ManagerAgent):
         self.fit_tank()                  # this round's water comes first; later promises get what remains
         for request in sorted(wanting, key=rank):
             asked = request['amount']
-            request['amount'] = min(asked, self.unpromised(request['priority'] == 'critical'))
+            request['amount'] = min(asked, self.unpromised())
             if request['amount'] > .01:
                 self.book.book(request, cycle)
             else:
@@ -863,11 +840,10 @@ class PotManager(ManagerAgent):
         return water if self.tank_left is None else min(water, _ml(self.tank_left))
 
     def choose_next(self, doses):
-        """Which of the pots that can be watered now goes first: critical, then deadline, then longest wait."""
+        """Which of the pots that can be watered now goes first, ranked like the requests."""
         def order(i):
             r = self.requests.get(i, {})
-            deadline = r.get('deadline_cycles')
-            return (r.get('priority') != 'critical', float('inf') if deadline is None else deadline, -r.get('wait_rounds', 0), i)
+            return (not r, self.rank_need(r) if r else i)
         return min((i for i, dose in doses.items() if dose), key=order, default=None)
 
 

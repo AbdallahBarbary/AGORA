@@ -1,15 +1,17 @@
 """The shared tank, the reaction to water the pump didn't give, and the short messages to the Manager."""
 import random
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import server
-from pot_agents import (CRITICAL_SHARE, HOLD_LIMIT, JUMP_CHECKS, JUMP_CHECKS_MAX, MAX_WAIT_ROUNDS, ROUND_SECONDS,
-                        PotAgents, PotManager, PotZoneAgent)
+from pot_agents import (HOLD_LIMIT, JUMP_CHECKS, JUMP_CHECKS_MAX, MAX_WAIT_ROUNDS, ROUND_SECONDS,
+                        PotAgents, PotManager)
 from pot_log import PotLog
 from pots import assess_pots
+from reservations import ReservationBook
 from test_pot_agents import T0, data
 
 DRY = [50, 65, 75, 60]        # North needs 20 mL, East 10 mL; West and South are fine
@@ -123,23 +125,16 @@ class TankTests(unittest.TestCase):
         for price, expected in zip(prices, (1, 1.6, 2.2, 2.8)):
             self.assertAlmostEqual(price, expected)
 
-    def test_the_last_water_is_kept_for_a_critical_pot(self):
-        for north, gets in ((50, 0), (20, 10)):              # 20% is below tomato's critical 30%
-            with self.subTest(north=north):
+    def test_a_pot_that_is_only_dry_can_get_the_last_water_in_the_tank(self):
+        for left in (10, 4):
+            with self.subTest(left=left):
                 bench = Bench()
-                bench.agents.restore_tank(100, 100 * (1 - CRITICAL_SHARE))
-                view = bench.read([north, 65, 75, 60], 0)
-                self.assertEqual(bench.given(), [gets, 0, 0, 0])
-                self.assertFalse(bench.agents.book.active(pot=1))
-                if not gets:
-                    self.assertIn('kept for critical pots', view['pots'][0]['reason'])
-
-    def test_a_normal_pot_only_gets_the_water_above_the_reserve(self):
-        bench = Bench()
-        bench.agents.restore_tank(100, 76)                    # 24 left, 20 kept back
-        bench.read(DRY, 0)
-        self.assertAlmostEqual(sum(bench.given()), 4)
-        self.assertAlmostEqual(bench.agents.book.promised(), 4)
+                bench.agents.restore_tank(100, 100 - left)
+                view = bench.read(DRY, 0)
+                self.assertEqual(view['pots'][0]['priority'], 'normal')
+                self.assertEqual(bench.given(), [left, 0, 0, 0])
+                bench.pump(0, left)
+                self.assertEqual((bench.left, bench.agents.book.promised()), (0, 0))
 
     def test_an_empty_tank_promises_nothing_and_a_refill_starts_a_round(self):
         bench = Bench()
@@ -363,52 +358,122 @@ class HandWateringTests(unittest.TestCase):
 
 
 class ShortMessageTests(unittest.TestCase):
-    def test_agents_never_send_the_manager_moisture_or_crop_science(self):
-        rng = random.Random(3)
-        numbers = {'level', 'forecast', 'trigger', 'stress', 'stress_line', 'reading', 'rate', 'target', 'critical', 'bdi'}
+    def test_no_message_contains_the_moisture_the_limit_or_fao(self):
+        """Checked against what each agent knew at that moment, in the text and in the message data."""
+        def values(body):
+            for key, value in body.items() if isinstance(body, dict) else enumerate(body):
+                if isinstance(value, (dict, list, tuple)):
+                    yield from values(value)
+                else:
+                    yield key, value
+        rng, seen = random.Random(3), 0
+        private = {'level', 'forecast', 'trigger', 'stress', 'stress_line', 'reading', 'raw', 'target', 'bdi', 'source'}
+        amounts = {'want_ml', 'need_ml', 'offered', 'minimum', 'current_cap', 'below_now', 'below_in_hour', 'wait_rounds', 'review_at'}
         for trial in range(20):
             bench = Bench(rng.choice((None, 100)))
             levels = [rng.uniform(5, 95) for _ in range(4)]
+            sent, send = [], bench.agents.bus.send
+            def spy(cycle, sender, recipient, kind, body, text, **kwargs):
+                sent.append((sender, body, text, dict(zip(('North', 'East', 'West', 'South'), bench.agents.agents))[sender]
+                             if sender != 'Manager' else None))
+                if sender != 'Manager':
+                    agent = sent[-1][3]
+                    secrets = [x for x in (agent.level, agent.trigger) if x is not None]
+                    for key, value in values(body):
+                        self.assertNotIn(key, private)
+                        # Amounts of water may happen to equal a percentage, so they are left out here.
+                        if type(value) in (int, float) and key not in amounts and not isinstance(value, bool):
+                            self.assertFalse(any(abs(value - x) < 1e-9 for x in secrets), (key, value, text))
+                    # The only percentages are the distances from the limit.
+                    said = {int(x) for x in re.findall(r'(\d+)%', text)}
+                    self.assertLessEqual(said, {abs(body.get(k) or 0) for k in ('below_now', 'below_in_hour')}, text)
+                return send(cycle, sender, recipient, kind, body, text, **kwargs)
+            bench.agents.bus.send = spy
             for n in range(8):
                 levels = [None if rng.random() < .05 else max(1, (level or 50) + rng.uniform(-4, 1)) for level in levels]
                 bench.read(levels, n * ROUND_SECONDS)
-            sent = [m for m in bench.agents.bus.feed if m['recipient'] == 'Manager']
-            self.assertTrue(sent)
-            for m in sent:
-                self.assertNotRegex(m['text'], r'%|FAO|[Ff]orecast|stress line')
-                self.assertFalse(numbers & set(m['body']), m)
+            for _, body, text, _ in sent:
+                self.assertNotRegex(text + str(body), r'FAO|stress line')
+            seen += len(sent)
+        self.assertGreater(seen, 1000)
 
-    def test_the_request_says_condition_amount_and_urgency(self):
-        view = Bench().read(DRY, 0)
-        texts = [m['text'] for m in view['messages'] if m['kind'] == 'recommendation']
-        self.assertEqual(texts, ['I’m dry. I’d like 50 mL and need at least 20 mL, now.',
-                                 'I’m dry. I’d like 40 mL and need at least 10 mL, now.'])
+    def test_a_request_says_where_it_stands_how_long_it_can_wait_and_how_much(self):
+        def said(view, zone='North'):
+            return [m['text'] for m in view['messages'] if m['sender'] == zone and m['kind'] == 'recommendation']
+        bench = Bench()
+        self.assertEqual(said(bench.read(DRY, 0)), ['I’m 10% below my limit, and I don’t know yet where I’ll be in an hour. '
+                                                    'I can’t wait. I’d like 50 mL and need at least 20 mL.'])
+        bench = Bench()
+        for n in range(3):                                    # 5 points an hour, for ten minutes
+            view = bench.read([50 + 5 * (2 - n) / 12, 90, 90, 90], n * ROUND_SECONDS)
+        self.assertRegex(said(view)[0], r'^I’m 10% below my limit, and in an hour I’ll be 15% below\. I can’t wait\. '
+                                        r'I’d like [\d.]+ mL and need at least [\d.]+ mL\. I’ve waited 2 rounds\.$')
+        bench = Bench()
+        for n in range(3):                                    # 10 points an hour, still 5 above
+            view = bench.read([65 + 10 * (2 - n) / 12, 90, 90, 90], n * ROUND_SECONDS)
+        self.assertRegex(said(view)[0], r'^I’m 5% above my limit, and in an hour I’ll be 5% below\. I can wait about 30 minutes\. ')
+        self.assertTrue(said(Bench().read([20, 90, 90, 90], 0))[0].startswith('I’m critical. I’m 40% below my limit'))
 
     def test_the_card_and_log_keep_every_number(self):
         north = Bench().read(DRY, 0)['pots'][0]
         for key in ('level', 'forecast', 'trigger', 'target', 'requested_ml', 'protective_ml', 'raw', 'crop_belief', 'deadline_rounds'):
             self.assertIsNotNone(north[key], key)
 
-    def request(self, zone, condition='dry', want=40, need=20, due=0, wait=0):
-        return PotManager().read_request(dict(cell=zone + ' pot', zone=zone, condition=condition, want_ml=want, need_ml=need,
-                                              due_rounds=due, wait_rounds=wait))
+    def request(self, zone, critical=False, want=40, need=20, due=0, wait=0, now=10, hour=None):
+        return PotManager().read_request(dict(cell=zone + ' pot', zone=zone, critical=critical, want_ml=want, need_ml=need,
+                                              due_rounds=due, wait_rounds=wait, below_now=now, below_in_hour=hour))
 
     def winner(self, *requests, water=10):
         given = PotManager().allocate(list(requests), water)
         self.assertAlmostEqual(sum(given.values()), min(water, sum(min(10, r['amount']) for r in requests)))
         return max(given, key=given.get).split()[0]
 
-    def test_the_manager_ranks_by_condition_urgency_long_wait_amount_then_wait(self):
+    def test_the_manager_ranks_critical_then_soonest_then_furthest_below_then_longest_wait(self):
         ask = self.request
-        self.assertEqual(self.winner(ask('North', due=0, need=40), ask('South', 'critical', due=0, need=20)), 'South')
-        self.assertEqual(self.winner(ask('North', due=3, need=40), ask('East', due=1, need=6, want=15)), 'East')
-        self.assertEqual(self.winner(ask('North', need=40), ask('East', need=6, want=15, wait=MAX_WAIT_ROUNDS)), 'East')
-        self.assertEqual(self.winner(ask('North', need=5), ask('East', need=20)), 'East')
-        self.assertEqual(self.winner(ask('North', need=20), ask('East', need=19, wait=1)), 'East')   # both need two doses
+        self.assertEqual(self.winner(ask('North', now=20), ask('South', True, now=5)), 'South')
+        self.assertEqual(self.winner(ask('North', due=3, now=-1), ask('East', due=1, now=-4)), 'East')
+        self.assertEqual(self.winner(ask('North', now=5, hour=30, wait=9), ask('East', now=15)), 'East')
+        self.assertEqual(self.winner(ask('North', hour=12, wait=9), ask('East', hour=20)), 'East')
+        self.assertEqual(self.winner(ask('North'), ask('East', hour=11)), 'East')      # not known yet: assumed steady
+        self.assertEqual(self.winner(ask('North', need=40), ask('East', wait=1)), 'East')
         self.assertEqual(self.winner(ask('North'), ask('East')), 'North')
 
+    def test_the_drier_of_two_dry_pots_gets_the_water_first(self):
+        bench = Bench()
+        bench.read([55, 55, 90, 90], 0)                       # North is 5 below its limit, East 15
+        self.assertEqual((bench.given(), bench.result['next']), ([0, 10, 0, 0], 1))
+
+    def drying(self, bench, *extra):
+        """Without water to give, North dries by .5 a round to 50 (10 below) and East by 1 to 60 (also 10 below)."""
+        for n in range(4):
+            bench.read([50 + .5 * (3 - n), 60 + (3 - n), *(extra or (90, 90))], n * ROUND_SECONDS, budget=10 if n == 3 else 0)
+        return bench.agents.manager.requests
+
+    def test_of_two_equally_dry_pots_the_one_drying_faster_gets_the_water_first(self):
+        bench = Bench()
+        requests = self.drying(bench)
+        (north, north_later), (east, east_later) = requests[0]['below'], requests[1]['below']
+        self.assertEqual((north, east), (10, 10))
+        self.assertGreater(east_later, north_later)
+        self.assertEqual((bench.given(), bench.result['next']), ([0, 10, 0, 0], 1))
+
+    def test_a_critical_pot_still_beats_both(self):
+        bench = Bench()
+        self.drying(bench, 90, 20)                            # South: 20% is critical for wheat
+        self.assertEqual((bench.given(), bench.result['next']), ([0, 0, 0, 10], 3))
+
+    def test_the_drier_pot_also_wins_a_later_slot(self):
+        book = ReservationBook(10)
+        book.capacity = {slot: 10 for slot in range(1, 9)}
+        request = dict(amount=10, earliest=1, latest=1, priority='normal')
+        book.book(dict(request, pot=0, below=(5, 5), wait=3), 1)
+        self.assertEqual(book.book(dict(request, pot=1, below=(15, 15)), 1)['slot'], 1)
+        self.assertEqual(book.active(pot=0)[0]['slot'], 2)
+        book.book(dict(request, pot=2, below=(30, 30), served=True), 1)      # just watered: it still gives way
+        self.assertEqual([book.active(pot=i)[0]['slot'] for i in (0, 1, 2)], [2, 1, 3])
+
     def test_critical_pots_share_in_proportion_to_their_need(self):
-        given = PotManager().allocate([self.request('North', 'critical', need=30), self.request('East', 'critical', need=10)], 8)
+        given = PotManager().allocate([self.request('North', True, need=30), self.request('East', True, need=10)], 8)
         self.assertEqual([round(x, 6) for x in given.values()], [6, 2])
 
 
